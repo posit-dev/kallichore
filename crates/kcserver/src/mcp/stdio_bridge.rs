@@ -198,37 +198,49 @@ pub async fn run(options: BridgeOptions) -> std::io::Result<()> {
 }
 
 /// Why no endpoint is answering.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Offline {
     /// No workspace could be found for this client.
     NoWorkspace,
 
+    /// A file in the connections directory exists but could not be read.
+    Unreadable { path: PathBuf, reason: String },
+
     /// A workspace was found, but its endpoint did not answer.
-    Unreachable,
+    Unreachable { url: String, reason: String },
 }
 
 impl Offline {
     /// The code tool calls report.
-    fn code(self) -> &'static str {
+    fn code(&self) -> &'static str {
         match self {
             Offline::NoWorkspace => "NO_WORKSPACE",
-            Offline::Unreachable => "POSITRON_NOT_RUNNING",
+            Offline::Unreadable { .. } => "CONNECTIONS_UNREADABLE",
+            Offline::Unreachable { .. } => "POSITRON_NOT_RUNNING",
         }
     }
 
     /// What the agent should tell the user.
-    fn message(self) -> &'static str {
+    fn message(&self) -> String {
         match self {
-            Offline::NoWorkspace => {
-                "No Positron workspace is open for this directory. Ask the user to open \
-                 this folder in Positron with the 'ai.mcp.enabled' setting on, then try \
-                 again; there is no need to reconnect."
-            }
-            Offline::Unreachable => {
-                "Positron is not reachable: the workspace is closed, or its MCP server is \
-                 turned off. Ask the user to open the workspace in Positron, then try again; \
-                 there is no need to reconnect."
-            }
+            Offline::NoWorkspace => "No Positron workspace is open for this directory. Ask \
+                 the user to open this folder in Positron with the 'ai.mcp.enabled' setting \
+                 on, then try again; there is no need to reconnect."
+                .to_string(),
+            Offline::Unreadable { path, reason } => format!(
+                "Could not read {} ({}). If this agent runs in a sandbox, ask the user to \
+                 allow it to read that directory, then try again; there is no need to \
+                 reconnect.",
+                path.display(),
+                reason
+            ),
+            Offline::Unreachable { url, reason } => format!(
+                "Positron's MCP endpoint at {} is not reachable ({}): the workspace is \
+                 closed, its MCP server is turned off, or something such as a sandbox is \
+                 blocking the connection. Ask the user to open the workspace in Positron, \
+                 then try again; there is no need to reconnect.",
+                url, reason
+            ),
         }
     }
 }
@@ -258,6 +270,10 @@ impl Endpoint {
             path: uri.path().to_string(),
             token: token.to_string(),
         })
+    }
+
+    fn url(&self) -> String {
+        format!("http://{}:{}{}", self.host, self.port, self.path)
     }
 
     /// The workspace the endpoint belongs to.
@@ -359,7 +375,7 @@ impl Resolver {
     }
 
     /// The endpoint to use, given the one that just stopped answering.
-    fn resolve(&mut self, stale: Option<&Endpoint>) -> Option<Endpoint> {
+    fn resolve(&mut self, stale: Option<&Endpoint>) -> Result<Endpoint, Offline> {
         if let Some(id) = self.options.workspace.clone() {
             return self.lookup(&id);
         }
@@ -369,12 +385,14 @@ impl Resolver {
                 self.environment_stale = true;
             }
             if self.environment_stale {
-                let moved = environment.workspace_id().and_then(|id| self.lookup(id));
+                let moved = environment
+                    .workspace_id()
+                    .and_then(|id| self.lookup(id).ok());
                 if let Some(moved) = moved {
-                    return Some(moved.with_caller(environment.caller_suffix()));
+                    return Ok(moved.with_caller(environment.caller_suffix()));
                 }
             }
-            return Some(environment);
+            return Ok(environment);
         }
 
         let id = self.workspace_for_working_dir()?;
@@ -382,17 +400,14 @@ impl Resolver {
     }
 
     /// Read the connections index.
-    fn index(&self) -> Option<Index> {
-        let path = self.options.connections.as_ref()?.join(INDEX_FILE);
-        let contents = match std::fs::read_to_string(&path) {
-            Ok(contents) => contents,
-            Err(e) => {
-                log::debug!("Could not read {}: {}", path.display(), e);
-                return None;
-            }
+    fn index(&self) -> Result<Index, Offline> {
+        let Some(dir) = self.options.connections.as_ref() else {
+            return Err(Offline::NoWorkspace);
         };
+        let path = dir.join(INDEX_FILE);
+        let contents = read_connections_file(&path)?;
         match serde_json::from_str::<Index>(&contents) {
-            Ok(index) if index.version == CONNECTIONS_VERSION => Some(index),
+            Ok(index) if index.version == CONNECTIONS_VERSION => Ok(index),
             Ok(index) => {
                 log::warn!(
                     "Ignoring {}, which is version {}; this bridge reads version {}",
@@ -400,25 +415,27 @@ impl Resolver {
                     index.version,
                     CONNECTIONS_VERSION
                 );
-                None
+                Err(Offline::NoWorkspace)
             }
             Err(e) => {
                 log::warn!("Could not parse {}: {}", path.display(), e);
-                None
+                Err(Offline::NoWorkspace)
             }
         }
     }
 
     /// A workspace's current endpoint, from its descriptor.
-    fn lookup(&self, workspace_id: &str) -> Option<Endpoint> {
+    fn lookup(&self, workspace_id: &str) -> Result<Endpoint, Offline> {
         let index = self.index()?;
-        let entry = index.workspaces.get(workspace_id)?;
-        let contents = std::fs::read_to_string(&entry.descriptor)
-            .map_err(|e| log::debug!("Could not read {}: {}", entry.descriptor.display(), e))
-            .ok()?;
-        let descriptor: Descriptor = serde_json::from_str(&contents)
-            .map_err(|e| log::warn!("Could not parse {}: {}", entry.descriptor.display(), e))
-            .ok()?;
+        let entry = index
+            .workspaces
+            .get(workspace_id)
+            .ok_or(Offline::NoWorkspace)?;
+        let contents = read_connections_file(&entry.descriptor)?;
+        let descriptor: Descriptor = serde_json::from_str(&contents).map_err(|e| {
+            log::warn!("Could not parse {}: {}", entry.descriptor.display(), e);
+            Offline::NoWorkspace
+        })?;
         if descriptor.version != CONNECTIONS_VERSION {
             log::warn!(
                 "Ignoring {}, which is version {}; this bridge reads version {}",
@@ -426,15 +443,15 @@ impl Resolver {
                 descriptor.version,
                 CONNECTIONS_VERSION
             );
-            return None;
+            return Err(Offline::NoWorkspace);
         }
-        Endpoint::parse(&descriptor.url, &descriptor.token)
+        Endpoint::parse(&descriptor.url, &descriptor.token).ok_or(Offline::NoWorkspace)
     }
 
     /// The workspace whose folder most closely contains the working directory,
     /// or of two that list the same folder, the one used most recently.
-    fn workspace_for_working_dir(&self) -> Option<String> {
-        let working_dir = canonical(self.working_dir.as_ref()?);
+    fn workspace_for_working_dir(&self) -> Result<String, Offline> {
+        let working_dir = canonical(self.working_dir.as_ref().ok_or(Offline::NoWorkspace)?);
         let index = self.index()?;
         index
             .workspaces
@@ -451,7 +468,26 @@ impl Resolver {
             })
             .max()
             .map(|(_, _, id)| id)
+            .ok_or(Offline::NoWorkspace)
     }
+}
+
+/// Read a file in the connections directory. A missing file means nothing is
+/// registered; any other failure, such as a sandbox denying the read, is its
+/// own reason.
+fn read_connections_file(path: &Path) -> Result<String, Offline> {
+    std::fs::read_to_string(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            log::debug!("Could not read {}: {}", path.display(), e);
+            Offline::NoWorkspace
+        } else {
+            log::warn!("Could not read {}: {}", path.display(), e);
+            Offline::Unreadable {
+                path: path.to_path_buf(),
+                reason: e.to_string(),
+            }
+        }
+    })
 }
 
 /// A path with symbolic links resolved when it exists, so that `/tmp` and
@@ -520,9 +556,12 @@ impl Link {
         self.session_id = None;
 
         for _ in 0..2 {
-            let Some(endpoint) = self.resolver.resolve(stale.as_ref()) else {
-                self.offline = Offline::NoWorkspace;
-                return false;
+            let endpoint = match self.resolver.resolve(stale.as_ref()) {
+                Ok(endpoint) => endpoint,
+                Err(offline) => {
+                    self.offline = offline;
+                    return false;
+                }
             };
 
             let Some(handshake) = self.handshake.clone() else {
@@ -557,17 +596,23 @@ impl Link {
                 }
                 Status::Refused(reason) => {
                     log::info!("Positron's MCP endpoint did not answer: {}", reason);
+                    self.offline = Offline::Unreachable {
+                        url: endpoint.url(),
+                        reason,
+                    };
                     stale = Some(endpoint);
                 }
                 Status::Failed(reason) => {
                     log::warn!("Positron's MCP endpoint refused the handshake: {}", reason);
-                    self.offline = Offline::Unreachable;
+                    self.offline = Offline::Unreachable {
+                        url: endpoint.url(),
+                        reason,
+                    };
                     return outcome.answered;
                 }
             }
         }
 
-        self.offline = Offline::Unreachable;
         false
     }
 
@@ -636,8 +681,8 @@ impl Bridge {
         if link.connect(Some(&self.out)).await {
             return;
         }
-        let offline = link.offline;
-        if let Some(reply) = offline_reply(&message, offline, &mut link.protocol_version) {
+        let offline = link.offline.clone();
+        if let Some(reply) = offline_reply(&message, &offline, &mut link.protocol_version) {
             self.send(&reply);
         }
     }
@@ -703,6 +748,10 @@ impl Bridge {
                     log::info!("Positron's MCP endpoint did not answer: {}", reason);
                     let mut link = self.link.lock().await;
                     if link.generation == generation {
+                        link.offline = Offline::Unreachable {
+                            url: endpoint.url(),
+                            reason,
+                        };
                         link.connect(None).await;
                     }
                 }
@@ -717,8 +766,8 @@ impl Bridge {
         }
 
         let mut link = self.link.lock().await;
-        let offline = link.offline;
-        if let Some(reply) = offline_reply(&message, offline, &mut link.protocol_version) {
+        let offline = link.offline.clone();
+        if let Some(reply) = offline_reply(&message, &offline, &mut link.protocol_version) {
             self.send(&reply);
         }
     }
@@ -897,7 +946,12 @@ async fn post(
     ) {
         let body = read_body(response.into_body()).await.unwrap_or_default();
         return Outcome {
-            status: Status::Refused(format!("{}: {}", status, body.trim())),
+            // The first line only, since a proxy may answer with a whole page.
+            status: Status::Refused(format!(
+                "{}: {}",
+                status,
+                body.trim().lines().next().unwrap_or_default()
+            )),
             answered,
             session_id: None,
         };
@@ -1038,7 +1092,8 @@ fn base_request(method: Method, endpoint: &Endpoint) -> http::request::Builder {
         .header(AUTHORIZATION, format!("Bearer {}", endpoint.token))
 }
 
-/// Send a request over a fresh loopback connection.
+/// Send a request over a fresh loopback connection, or through a loopback
+/// proxy when no direct connection can be made.
 ///
 /// A connection that cannot be made is a refusal; a request that cannot be
 /// delivered over one that was made may have been read, so it is a failure.
@@ -1046,11 +1101,44 @@ async fn send(
     endpoint: &Endpoint,
     request: Request<Full<Bytes>>,
 ) -> Result<Response<Incoming>, Status> {
-    let address = (endpoint.host.as_str(), endpoint.port);
-    let stream = match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(address)).await {
-        Ok(Ok(stream)) => stream,
-        Ok(Err(e)) => return Err(Status::Refused(e.to_string())),
-        Err(_) => return Err(Status::Refused("timed out connecting".to_string())),
+    send_via(endpoint, request, loopback_proxy()).await
+}
+
+async fn send_via(
+    endpoint: &Endpoint,
+    mut request: Request<Full<Bytes>>,
+    proxy: Option<(String, u16)>,
+) -> Result<Response<Incoming>, Status> {
+    let mut proxied = false;
+    let stream = match connect(&endpoint.host, endpoint.port).await {
+        Ok(stream) => stream,
+        Err(direct) => {
+            let Some((host, port)) = proxy else {
+                return Err(Status::Refused(direct));
+            };
+            log::debug!(
+                "Could not connect to {}:{} ({}); trying the proxy at {}:{}",
+                endpoint.host,
+                endpoint.port,
+                direct,
+                host,
+                port
+            );
+            let stream = connect(&host, port).await.map_err(|e| {
+                Status::Refused(format!("{}; the proxy at {}:{}: {}", direct, host, port, e))
+            })?;
+            // A proxy takes the target from the request line.
+            *request.uri_mut() = format!(
+                "http://{}:{}{}",
+                endpoint.host,
+                endpoint.port,
+                request.uri()
+            )
+            .parse()
+            .map_err(|e| Status::Refused(format!("Could not address the proxy: {}", e)))?;
+            proxied = true;
+            stream
+        }
     };
     let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
         .await
@@ -1060,10 +1148,57 @@ async fn send(
             log::debug!("MCP relay connection ended: {}", e);
         }
     });
-    sender
+    let response = sender
         .send_request(request)
         .await
-        .map_err(|e| Status::Failed(format!("Could not deliver the request to Positron: {}", e)))
+        .map_err(|e| Status::Failed(format!("Could not deliver the request to Positron: {}", e)))?;
+
+    // The listener never answers 502 itself, so from a proxy it means the
+    // endpoint was not reached. A 504 may follow a forwarded request, so it is
+    // left to be a failure.
+    if proxied && response.status() == StatusCode::BAD_GATEWAY {
+        return Err(Status::Refused(format!(
+            "the proxy could not reach it: {}",
+            response.status()
+        )));
+    }
+    Ok(response)
+}
+
+async fn connect(host: &str, port: u16) -> Result<TcpStream, String> {
+    match tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect((host, port))).await {
+        Ok(Ok(stream)) => Ok(stream),
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(_) => Err("timed out connecting".to_string()),
+    }
+}
+
+/// The HTTP proxy in the environment, if it is on loopback.
+///
+/// A sandbox that blocks loopback connections typically lets them through a
+/// proxy of its own on loopback. A proxy elsewhere could not reach this
+/// machine's loopback, and must not be handed the endpoint's token.
+/// `NO_PROXY` is not consulted: the proxy is used only once a direct
+/// connection has already failed.
+fn loopback_proxy() -> Option<(String, u16)> {
+    ["http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"]
+        .iter()
+        .filter_map(|var| std::env::var(var).ok())
+        .find(|value| !value.is_empty())
+        .and_then(|url| parse_loopback_proxy(&url))
+}
+
+fn parse_loopback_proxy(url: &str) -> Option<(String, u16)> {
+    let uri: hyper::Uri = url.parse().ok()?;
+    if uri.scheme_str().is_some_and(|scheme| scheme != "http") {
+        return None;
+    }
+    let host = uri.host()?.trim_start_matches('[').trim_end_matches(']');
+    let loopback = host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    loopback.then(|| (host.to_string(), uri.port_u16().unwrap_or(1080)))
 }
 
 /// Read a whole response body as text.
@@ -1142,7 +1277,7 @@ impl ServerHandler for OfflineServer {
 /// has nothing to reconnect once it is; tool calls say what the user has to do.
 fn offline_reply(
     message: &Value,
-    offline: Offline,
+    offline: &Offline,
     protocol_version: &mut Option<String>,
 ) -> Option<Value> {
     let id = message.get("id")?;
@@ -1180,7 +1315,7 @@ fn offline_reply(
             "message": offline.message(),
         }))),
         Some("ping") => Ok(json!({})),
-        _ => return Some(error_response(id, -32603, offline.message())),
+        _ => return Some(error_response(id, -32603, &offline.message())),
     };
 
     let mut result = match result {
@@ -1234,13 +1369,106 @@ mod tests {
         let mut version = None;
         let call = json!({ "jsonrpc": "2.0", "id": 7, "method": "tools/call",
                            "params": { "name": "list_sessions" } });
-        let reply = offline_reply(&call, Offline::NoWorkspace, &mut version).unwrap();
+        let reply = offline_reply(&call, &Offline::NoWorkspace, &mut version).unwrap();
         assert_eq!(reply["id"], 7);
         assert_eq!(reply["result"]["isError"], true);
         assert_eq!(reply["result"]["structuredContent"]["code"], "NO_WORKSPACE");
         assert!(reply["result"].get("resultType").is_none());
 
         let notification = json!({ "jsonrpc": "2.0", "method": "notifications/cancelled" });
-        assert!(offline_reply(&notification, Offline::Unreachable, &mut version).is_none());
+        assert!(offline_reply(&notification, &Offline::NoWorkspace, &mut version).is_none());
+    }
+
+    #[test]
+    fn only_loopback_proxies_are_used() {
+        let local = |host: &str, port| Some((host.to_string(), port));
+        assert_eq!(
+            parse_loopback_proxy("http://127.0.0.1:8099"),
+            local("127.0.0.1", 8099)
+        );
+        assert_eq!(
+            parse_loopback_proxy("http://localhost:8099/"),
+            local("localhost", 8099)
+        );
+        assert_eq!(
+            parse_loopback_proxy("localhost:8099"),
+            local("localhost", 8099)
+        );
+        assert_eq!(
+            parse_loopback_proxy("http://[::1]:3128"),
+            local("::1", 3128)
+        );
+        assert_eq!(parse_loopback_proxy("http://proxy.corp.example:8080"), None);
+        assert_eq!(parse_loopback_proxy("http://10.0.0.1:8080"), None);
+        assert_eq!(parse_loopback_proxy("socks5://127.0.0.1:1080"), None);
+    }
+
+    /// A proxy that answers one request with `reply` and hands back the
+    /// request it received.
+    async fn fake_proxy(reply: &'static str) -> (u16, JoinHandle<String>) {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut received = Vec::new();
+            let mut buffer = [0u8; 1024];
+            while !received.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = stream.read(&mut buffer).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                received.extend_from_slice(&buffer[..n]);
+            }
+            stream.write_all(reply.as_bytes()).await.unwrap();
+            String::from_utf8_lossy(&received).to_string()
+        });
+        (port, handle)
+    }
+
+    async fn dead_endpoint() -> Endpoint {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        Endpoint::parse(&format!("http://127.0.0.1:{}/mcp/w/x", port), "secret").unwrap()
+    }
+
+    #[tokio::test]
+    async fn unreachable_endpoints_are_tried_through_the_proxy() {
+        let endpoint = dead_endpoint().await;
+        let request = || {
+            base_request(Method::GET, &endpoint)
+                .body(Full::new(Bytes::new()))
+                .unwrap()
+        };
+
+        assert!(matches!(
+            send_via(&endpoint, request(), None).await,
+            Err(Status::Refused(_))
+        ));
+
+        let (port, proxy) = fake_proxy("HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n").await;
+        let response = send_via(&endpoint, request(), Some(("127.0.0.1".to_string(), port)))
+            .await
+            .ok()
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let received = proxy.await.unwrap();
+        assert!(
+            received.starts_with(&format!("GET {} HTTP/1.1", endpoint.url())),
+            "{}",
+            received
+        );
+        assert!(
+            received.contains("authorization: Bearer secret"),
+            "{}",
+            received
+        );
+
+        // A proxy that cannot reach the endpoint is a refusal, so the bridge
+        // looks for the endpoint again.
+        let (port, _) = fake_proxy("HTTP/1.1 502 Bad Gateway\r\ncontent-length: 0\r\n\r\n").await;
+        let result = send_via(&endpoint, request(), Some(("127.0.0.1".to_string(), port))).await;
+        assert!(matches!(result, Err(Status::Refused(_))));
     }
 }
