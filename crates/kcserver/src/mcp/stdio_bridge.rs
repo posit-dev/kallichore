@@ -946,7 +946,12 @@ async fn post(
     ) {
         let body = read_body(response.into_body()).await.unwrap_or_default();
         return Outcome {
-            status: Status::Refused(format!("{}: {}", status, body.trim())),
+            // The first line only, since a proxy may answer with a whole page.
+            status: Status::Refused(format!(
+                "{}: {}",
+                status,
+                body.trim().lines().next().unwrap_or_default()
+            )),
             answered,
             session_id: None,
         };
@@ -1148,14 +1153,10 @@ async fn send_via(
         .await
         .map_err(|e| Status::Failed(format!("Could not deliver the request to Positron: {}", e)))?;
 
-    // The listener never answers these itself, so from a proxy they mean the
-    // endpoint was not reached.
-    if proxied
-        && matches!(
-            response.status(),
-            StatusCode::BAD_GATEWAY | StatusCode::GATEWAY_TIMEOUT
-        )
-    {
+    // The listener never answers 502 itself, so from a proxy it means the
+    // endpoint was not reached. A 504 may follow a forwarded request, so it is
+    // left to be a failure.
+    if proxied && response.status() == StatusCode::BAD_GATEWAY {
         return Err(Status::Refused(format!(
             "the proxy could not reach it: {}",
             response.status()
@@ -1414,6 +1415,9 @@ mod tests {
             let mut buffer = [0u8; 1024];
             while !received.windows(4).any(|w| w == b"\r\n\r\n") {
                 let n = stream.read(&mut buffer).await.unwrap();
+                if n == 0 {
+                    break;
+                }
                 received.extend_from_slice(&buffer[..n]);
             }
             stream.write_all(reply.as_bytes()).await.unwrap();
