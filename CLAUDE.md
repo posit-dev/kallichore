@@ -239,7 +239,10 @@ separate from the main API transport, because agents need a URL.
   recently active on a tie. It ignores connection files whose `version` is not 1. It resolves lazily and
   again after a refusal, and answers the handshake, tool list, and tool calls itself while no
   endpoint answers, so an agent never has to reconnect. Stdout carries the protocol; logs go to
-  stderr. A request is retried only when it never reached a handler.
+  stderr. A request is retried only when it never reached a handler. When a direct connection
+  fails, it retries through the HTTP proxy in `http_proxy`/`all_proxy` (either case) if that proxy
+  is on loopback, which is how agents in a network sandbox reach the endpoint; a remote proxy is
+  never used, since it would be handed the token.
 - Connected agents are known through presence: for as long as it runs, the bridge holds
   `GET /mcp/w/<id>/presence` open, describing itself in the query string (`name`, `version`,
   `pid`, `cwd`). The workspace lists it while the response is open and drops it when the

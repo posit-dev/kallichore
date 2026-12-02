@@ -440,6 +440,34 @@ async fn test_bridge_ignores_connections_of_another_version() {
     assert_eq!(result.field("code"), &json!("NO_WORKSPACE"));
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn test_bridge_reports_unreadable_connections() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let connections = root.path().join("connections");
+    std::fs::create_dir_all(&connections).unwrap();
+    let index_path = connections.join("connections.json");
+    std::fs::write(&index_path, "{}").unwrap();
+    std::fs::set_permissions(&index_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read(&index_path).is_ok() {
+        // Permissions do not bind this user (root).
+        return;
+    }
+
+    let mut agent = StdioAgent::spawn(
+        &["--connections", connections.to_str().unwrap()],
+        &[],
+        root.path(),
+    );
+    agent.initialize().await;
+    let result = agent.call_tool("list_sessions", json!({})).await;
+    assert_eq!(result.field("code"), &json!("CONNECTIONS_UNREADABLE"));
+    let message = result.field("message").as_str().unwrap();
+    assert!(message.contains("connections.json"), "{}", message);
+}
+
 #[tokio::test]
 async fn test_bridge_started_before_positron_connects_when_it_arrives() {
     let root = tempfile::tempdir().unwrap();
@@ -482,6 +510,8 @@ async fn test_bridge_started_before_positron_connects_when_it_arrives() {
     let result = agent.call_tool("list_sessions", json!({})).await;
     assert!(result.is_error, "{:?}", result);
     assert_eq!(result.field("code"), &json!("POSITRON_NOT_RUNNING"));
+    let message = result.field("message").as_str().unwrap();
+    assert!(message.contains(&dead_port.to_string()), "{}", message);
 
     // Positron starts and registers the workspace again.
     let server = TestServer::start().await;
