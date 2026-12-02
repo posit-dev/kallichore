@@ -747,11 +747,11 @@ impl Bridge {
                 Status::Refused(reason) => {
                     log::info!("Positron's MCP endpoint did not answer: {}", reason);
                     let mut link = self.link.lock().await;
-                    link.offline = Offline::Unreachable {
-                        url: endpoint.url(),
-                        reason,
-                    };
                     if link.generation == generation {
+                        link.offline = Offline::Unreachable {
+                            url: endpoint.url(),
+                            reason,
+                        };
                         link.connect(None).await;
                     }
                 }
@@ -1198,7 +1198,7 @@ fn parse_loopback_proxy(url: &str) -> Option<(String, u16)> {
         || host
             .parse::<std::net::IpAddr>()
             .is_ok_and(|ip| ip.is_loopback());
-    loopback.then(|| (host.to_string(), uri.port_u16().unwrap_or(80)))
+    loopback.then(|| (host.to_string(), uri.port_u16().unwrap_or(1080)))
 }
 
 /// Read a whole response body as text.
