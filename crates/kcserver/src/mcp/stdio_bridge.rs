@@ -80,6 +80,13 @@ const SESSION_HEADER: &str = "mcp-session-id";
 /// The header naming the protocol version a request speaks.
 const PROTOCOL_HEADER: &str = "mcp-protocol-version";
 
+/// The header repeating a 2026-07-28 message's method, for routing.
+const METHOD_HEADER: &str = "mcp-method";
+
+/// The header repeating the tool, prompt, resource or task a 2026-07-28
+/// request addresses, for routing.
+const NAME_HEADER: &str = "mcp-name";
+
 /// Where a 2026-07-28 request names its protocol version.
 const META_PROTOCOL_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
 
@@ -852,6 +859,12 @@ async fn post(
     if let Some(version) = protocol_version {
         builder = builder.header(PROTOCOL_HEADER, version);
     }
+    if let Some(method) = message.get("method").and_then(Value::as_str) {
+        builder = builder.header(METHOD_HEADER, method);
+        if let Some(name) = routing_name(method, message.get("params")) {
+            builder = builder.header(NAME_HEADER, header_value(name));
+        }
+    }
     let request = match builder.body(Full::new(Bytes::from(message.to_string()))) {
         Ok(request) => request,
         Err(e) => {
@@ -887,7 +900,8 @@ async fn post(
         .is_some_and(|value| value.starts_with("text/event-stream"));
 
     // Refusals from the listener and from the protocol layer's session check
-    // happen before any tool is reached.
+    // happen before any tool is reached. A 2026-07-28 request for an unknown
+    // method is also answered 404, but with a reply to the request.
     if matches!(
         status,
         StatusCode::UNAUTHORIZED
@@ -896,6 +910,16 @@ async fn post(
             | StatusCode::SERVICE_UNAVAILABLE
     ) {
         let body = read_body(response.into_body()).await.unwrap_or_default();
+        if let Ok(reply) = serde_json::from_str::<Value>(&body) {
+            if id.is_some() && reply.get("id") == id.as_ref() {
+                deliver(reply);
+                return Outcome {
+                    status: Status::Done,
+                    answered,
+                    session_id: issued_session,
+                };
+            }
+        }
         return Outcome {
             status: Status::Refused(format!("{}: {}", status, body.trim())),
             answered,
@@ -1120,6 +1144,32 @@ fn request_protocol_version(message: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
+/// What a request's `Mcp-Name` header repeats from its params, if its method
+/// has one.
+fn routing_name<'a>(method: &str, params: Option<&'a Value>) -> Option<&'a str> {
+    let key = match method {
+        "tools/call" | "prompts/get" => "name",
+        "resources/read" | "resources/subscribe" | "resources/unsubscribe" => "uri",
+        "tasks/get" | "tasks/update" | "tasks/cancel" => "taskId",
+        _ => return None,
+    };
+    params?.get(key)?.as_str()
+}
+
+/// A value as a header carries it: as is when it is printable ASCII without
+/// surrounding whitespace, otherwise Base64 in the `=?base64?...?=` wrapper.
+fn header_value(value: &str) -> String {
+    use base64::{prelude::BASE64_STANDARD, Engine};
+    let plain = value.bytes().all(|b| (0x20..=0x7e).contains(&b))
+        && value.trim_matches([' ', '\t']) == value
+        && !(value.starts_with("=?base64?") && value.ends_with("?="));
+    if plain {
+        value.to_string()
+    } else {
+        format!("=?base64?{}?=", BASE64_STANDARD.encode(value))
+    }
+}
+
 /// A JSON-RPC error response.
 fn error_response(id: &Value, code: i64, message: &str) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
@@ -1227,6 +1277,14 @@ mod tests {
         deliver_event("id: 0\nretry: 3000\ndata:\n\n", &mut deliver);
         deliver_event("event: message\ndata: {\"id\":1}\n\n", &mut deliver);
         assert_eq!(delivered, vec![json!({ "id": 1 })]);
+    }
+
+    #[test]
+    fn header_values_are_wrapped_when_they_cannot_travel_bare() {
+        assert_eq!(header_value("list_sessions"), "list_sessions");
+        assert_eq!(header_value("file:///a b.R"), "file:///a b.R");
+        assert_eq!(header_value(" x"), "=?base64?IHg=?=");
+        assert_eq!(header_value("é"), "=?base64?w6k=?=");
     }
 
     #[test]
