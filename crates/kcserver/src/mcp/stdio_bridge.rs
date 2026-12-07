@@ -937,14 +937,20 @@ async fn post(
         .is_some_and(|value| value.starts_with("text/event-stream"));
 
     // Refusals from the listener and from the protocol layer's session check
-    // happen before any tool is reached.
+    // happen before any tool is reached. The listener never answers 407 or
+    // 502 itself, so those come from a proxy. A 407 means the proxy did not
+    // forward the request; a 502 may follow one it forwarded, so it is a
+    // refusal only for the handshake, which runs nothing.
+    let handshake = message.get("method").and_then(Value::as_str) == Some("initialize");
     if matches!(
         status,
         StatusCode::UNAUTHORIZED
             | StatusCode::FORBIDDEN
             | StatusCode::NOT_FOUND
             | StatusCode::SERVICE_UNAVAILABLE
-    ) {
+            | StatusCode::PROXY_AUTHENTICATION_REQUIRED
+    ) || (handshake && status == StatusCode::BAD_GATEWAY)
+    {
         let body = read_body(response.into_body()).await.unwrap_or_default();
         return Outcome {
             // The first line only, since a proxy may answer with a whole page.
@@ -1110,7 +1116,6 @@ async fn send_via(
     mut request: Request<Full<Bytes>>,
     proxy: Option<Proxy>,
 ) -> Result<Response<Incoming>, Status> {
-    let mut proxied = false;
     let stream = match connect(&endpoint.host, endpoint.port).await {
         Ok(stream) => stream,
         Err(direct) => {
@@ -1145,7 +1150,6 @@ async fn send_via(
             )
             .parse()
             .map_err(|e| Status::Refused(format!("Could not address the proxy: {}", e)))?;
-            proxied = true;
             stream
         }
     };
@@ -1157,26 +1161,10 @@ async fn send_via(
             log::debug!("MCP relay connection ended: {}", e);
         }
     });
-    let response = sender
+    sender
         .send_request(request)
         .await
-        .map_err(|e| Status::Failed(format!("Could not deliver the request to Positron: {}", e)))?;
-
-    // The listener never answers 502 or 407 itself, so from a proxy they mean
-    // the endpoint was not reached. A 504 may follow a forwarded request, so
-    // it is left to be a failure.
-    if proxied
-        && matches!(
-            response.status(),
-            StatusCode::BAD_GATEWAY | StatusCode::PROXY_AUTHENTICATION_REQUIRED
-        )
-    {
-        return Err(Status::Refused(format!(
-            "the proxy did not forward the request: {}",
-            response.status()
-        )));
-    }
-    Ok(response)
+        .map_err(|e| Status::Failed(format!("Could not deliver the request to Positron: {}", e)))
 }
 
 async fn connect(host: &str, port: u16) -> Result<TcpStream, String> {
@@ -1528,16 +1516,32 @@ mod tests {
             "{}",
             received
         );
+    }
 
-        // A proxy that does not forward the request is a refusal, so the
-        // bridge looks for the endpoint again.
-        for reply in [
-            "HTTP/1.1 502 Bad Gateway\r\ncontent-length: 0\r\n\r\n",
-            "HTTP/1.1 407 Proxy Authentication Required\r\ncontent-length: 0\r\n\r\n",
+    /// A refusal is sent again, so only statuses that mean nothing ran may
+    /// be refusals.
+    #[tokio::test]
+    async fn proxy_errors_are_refusals_only_when_nothing_ran() {
+        let bad_gateway = "HTTP/1.1 502 Bad Gateway\r\ncontent-length: 0\r\n\r\n";
+        let auth_required =
+            "HTTP/1.1 407 Proxy Authentication Required\r\ncontent-length: 0\r\n\r\n";
+        for (reply, method, refused) in [
+            (bad_gateway, "initialize", true),
+            (bad_gateway, "tools/call", false),
+            (auth_required, "tools/call", true),
         ] {
             let (port, _) = fake_proxy(reply).await;
-            let result = send_via(&endpoint, request(), proxy_at(port)).await;
-            assert!(matches!(result, Err(Status::Refused(_))), "{}", reply);
+            let endpoint =
+                Endpoint::parse(&format!("http://127.0.0.1:{}/mcp/w/x", port), "secret").unwrap();
+            let message = json!({ "jsonrpc": "2.0", "id": 1, "method": method });
+            let outcome = post(&endpoint, None, None, &message, &mut |_| {}).await;
+            assert_eq!(
+                matches!(outcome.status, Status::Refused(_)),
+                refused,
+                "{} to {}",
+                reply.lines().next().unwrap(),
+                method
+            );
         }
     }
 }
