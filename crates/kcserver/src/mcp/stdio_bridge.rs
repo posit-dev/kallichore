@@ -47,10 +47,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use base64::Engine;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
-use hyper::header::{AUTHORIZATION, CONTENT_TYPE, HOST};
+use hyper::header::{HeaderValue, AUTHORIZATION, CONTENT_TYPE, HOST, PROXY_AUTHORIZATION};
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use rmcp::model::{
@@ -1107,13 +1108,13 @@ async fn send(
 async fn send_via(
     endpoint: &Endpoint,
     mut request: Request<Full<Bytes>>,
-    proxy: Option<(String, u16)>,
+    proxy: Option<Proxy>,
 ) -> Result<Response<Incoming>, Status> {
     let mut proxied = false;
     let stream = match connect(&endpoint.host, endpoint.port).await {
         Ok(stream) => stream,
         Err(direct) => {
-            let Some((host, port)) = proxy else {
+            let Some(proxy) = proxy else {
                 return Err(Status::Refused(direct));
             };
             log::debug!(
@@ -1121,12 +1122,20 @@ async fn send_via(
                 endpoint.host,
                 endpoint.port,
                 direct,
-                host,
-                port
+                proxy.host,
+                proxy.port
             );
-            let stream = connect(&host, port).await.map_err(|e| {
-                Status::Refused(format!("{}; the proxy at {}:{}: {}", direct, host, port, e))
+            let stream = connect(&proxy.host, proxy.port).await.map_err(|e| {
+                Status::Refused(format!(
+                    "{}; the proxy at {}:{}: {}",
+                    direct, proxy.host, proxy.port, e
+                ))
             })?;
+            if let Some(credentials) = proxy.authorization {
+                request
+                    .headers_mut()
+                    .insert(PROXY_AUTHORIZATION, credentials);
+            }
             // A proxy takes the target from the request line.
             *request.uri_mut() = format!(
                 "http://{}:{}{}",
@@ -1153,12 +1162,17 @@ async fn send_via(
         .await
         .map_err(|e| Status::Failed(format!("Could not deliver the request to Positron: {}", e)))?;
 
-    // The listener never answers 502 itself, so from a proxy it means the
-    // endpoint was not reached. A 504 may follow a forwarded request, so it is
-    // left to be a failure.
-    if proxied && response.status() == StatusCode::BAD_GATEWAY {
+    // The listener never answers 502 or 407 itself, so from a proxy they mean
+    // the endpoint was not reached. A 504 may follow a forwarded request, so
+    // it is left to be a failure.
+    if proxied
+        && matches!(
+            response.status(),
+            StatusCode::BAD_GATEWAY | StatusCode::PROXY_AUTHENTICATION_REQUIRED
+        )
+    {
         return Err(Status::Refused(format!(
-            "the proxy could not reach it: {}",
+            "the proxy did not forward the request: {}",
             response.status()
         )));
     }
@@ -1173,6 +1187,15 @@ async fn connect(host: &str, port: u16) -> Result<TcpStream, String> {
     }
 }
 
+/// A loopback HTTP proxy, with the `Proxy-Authorization` its URL's
+/// credentials call for.
+#[derive(Debug, PartialEq)]
+struct Proxy {
+    host: String,
+    port: u16,
+    authorization: Option<HeaderValue>,
+}
+
 /// The HTTP proxy in the environment, if it is on loopback.
 ///
 /// A sandbox that blocks loopback connections typically lets them through a
@@ -1180,7 +1203,7 @@ async fn connect(host: &str, port: u16) -> Result<TcpStream, String> {
 /// machine's loopback, and must not be handed the endpoint's token.
 /// `NO_PROXY` is not consulted: the proxy is used only once a direct
 /// connection has already failed.
-fn loopback_proxy() -> Option<(String, u16)> {
+fn loopback_proxy() -> Option<Proxy> {
     ["http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"]
         .iter()
         .filter_map(|var| std::env::var(var).ok())
@@ -1188,7 +1211,7 @@ fn loopback_proxy() -> Option<(String, u16)> {
         .and_then(|url| parse_loopback_proxy(&url))
 }
 
-fn parse_loopback_proxy(url: &str) -> Option<(String, u16)> {
+fn parse_loopback_proxy(url: &str) -> Option<Proxy> {
     let uri: hyper::Uri = url.parse().ok()?;
     if uri.scheme_str().is_some_and(|scheme| scheme != "http") {
         return None;
@@ -1198,7 +1221,26 @@ fn parse_loopback_proxy(url: &str) -> Option<(String, u16)> {
         || host
             .parse::<std::net::IpAddr>()
             .is_ok_and(|ip| ip.is_loopback());
-    loopback.then(|| (host.to_string(), uri.port_u16().unwrap_or(1080)))
+    if !loopback {
+        return None;
+    }
+    let authorization = match uri.authority()?.as_str().rsplit_once('@') {
+        Some((userinfo, _)) => {
+            let (user, password) = userinfo.split_once(':').unwrap_or((userinfo, ""));
+            let decode = |s| percent_encoding::percent_decode_str(s).decode_utf8_lossy();
+            let credentials = format!("{}:{}", decode(user), decode(password));
+            let encoded = base64::engine::general_purpose::STANDARD.encode(credentials);
+            let mut value = HeaderValue::from_str(&format!("Basic {}", encoded)).ok()?;
+            value.set_sensitive(true);
+            Some(value)
+        }
+        None => None,
+    };
+    Some(Proxy {
+        host: host.to_string(),
+        port: uri.port_u16().unwrap_or(1080),
+        authorization,
+    })
 }
 
 /// Read a whole response body as text.
@@ -1381,7 +1423,13 @@ mod tests {
 
     #[test]
     fn only_loopback_proxies_are_used() {
-        let local = |host: &str, port| Some((host.to_string(), port));
+        let local = |host: &str, port| {
+            Some(Proxy {
+                host: host.to_string(),
+                port,
+                authorization: None,
+            })
+        };
         assert_eq!(
             parse_loopback_proxy("http://127.0.0.1:8099"),
             local("127.0.0.1", 8099)
@@ -1401,6 +1449,14 @@ mod tests {
         assert_eq!(parse_loopback_proxy("http://proxy.corp.example:8080"), None);
         assert_eq!(parse_loopback_proxy("http://10.0.0.1:8080"), None);
         assert_eq!(parse_loopback_proxy("socks5://127.0.0.1:1080"), None);
+    }
+
+    #[test]
+    fn proxy_credentials_become_proxy_authorization() {
+        let proxy = parse_loopback_proxy("http://srt.abc:p%40ss@127.0.0.1:8099").unwrap();
+        assert_eq!((proxy.host.as_str(), proxy.port), ("127.0.0.1", 8099));
+        // base64("srt.abc:p@ss")
+        assert_eq!(proxy.authorization.unwrap(), "Basic c3J0LmFiYzpwQHNz");
     }
 
     /// A proxy that answers one request with `reply` and hands back the
@@ -1447,8 +1503,10 @@ mod tests {
             Err(Status::Refused(_))
         ));
 
+        let proxy_at = |port| parse_loopback_proxy(&format!("http://user:pass@127.0.0.1:{}", port));
+
         let (port, proxy) = fake_proxy("HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n").await;
-        let response = send_via(&endpoint, request(), Some(("127.0.0.1".to_string(), port)))
+        let response = send_via(&endpoint, request(), proxy_at(port))
             .await
             .ok()
             .unwrap();
@@ -1460,15 +1518,26 @@ mod tests {
             received
         );
         assert!(
-            received.contains("authorization: Bearer secret"),
+            received.contains("\r\nauthorization: Bearer secret"),
+            "{}",
+            received
+        );
+        // base64("user:pass")
+        assert!(
+            received.contains("proxy-authorization: Basic dXNlcjpwYXNz"),
             "{}",
             received
         );
 
-        // A proxy that cannot reach the endpoint is a refusal, so the bridge
-        // looks for the endpoint again.
-        let (port, _) = fake_proxy("HTTP/1.1 502 Bad Gateway\r\ncontent-length: 0\r\n\r\n").await;
-        let result = send_via(&endpoint, request(), Some(("127.0.0.1".to_string(), port))).await;
-        assert!(matches!(result, Err(Status::Refused(_))));
+        // A proxy that does not forward the request is a refusal, so the
+        // bridge looks for the endpoint again.
+        for reply in [
+            "HTTP/1.1 502 Bad Gateway\r\ncontent-length: 0\r\n\r\n",
+            "HTTP/1.1 407 Proxy Authentication Required\r\ncontent-length: 0\r\n\r\n",
+        ] {
+            let (port, _) = fake_proxy(reply).await;
+            let result = send_via(&endpoint, request(), proxy_at(port)).await;
+            assert!(matches!(result, Err(Status::Refused(_))), "{}", reply);
+        }
     }
 }

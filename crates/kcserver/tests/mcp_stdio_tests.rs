@@ -468,6 +468,27 @@ async fn test_bridge_reports_unreadable_connections() {
     assert!(message.contains("connections.json"), "{}", message);
 }
 
+/// A client that skips the handshake still learns why the endpoint is not
+/// answering.
+#[tokio::test]
+async fn test_bridge_explains_unreachable_endpoint_without_initialize() {
+    let root = tempfile::tempdir().unwrap();
+    let dead_port = pick_unused_tcp_port().unwrap();
+    let url = format!("http://127.0.0.1:{}/mcp/w/gone-abc123", dead_port);
+    let token = fake_token();
+    let mut agent = StdioAgent::spawn(
+        &[],
+        &[("POSITRON_MCP_URL", &url), ("POSITRON_MCP_TOKEN", &token)],
+        root.path(),
+    );
+
+    let result = agent.call_tool("list_sessions", json!({})).await;
+    assert!(result.is_error, "{:?}", result);
+    assert_eq!(result.field("code"), &json!("POSITRON_NOT_RUNNING"));
+    let message = result.field("message").as_str().unwrap();
+    assert!(message.contains(&dead_port.to_string()), "{}", message);
+}
+
 #[tokio::test]
 async fn test_bridge_started_before_positron_connects_when_it_arrives() {
     let root = tempfile::tempdir().unwrap();

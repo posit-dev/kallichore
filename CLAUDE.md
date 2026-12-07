@@ -241,7 +241,7 @@ separate from the main API transport, because agents need a URL.
   endpoint answers, so an agent never has to reconnect. Stdout carries the protocol; logs go to
   stderr. A request is retried only when it never reached a handler. When a direct connection
   fails, it retries through the HTTP proxy in `http_proxy`/`all_proxy` (either case) if that proxy
-  is on loopback, which is how agents in a network sandbox reach the endpoint; a remote proxy is
+  is on loopback, sending any credentials in its URL as `Proxy-Authorization`, which is how agents in a network sandbox reach the endpoint; a remote proxy is
   never used, since it would be handed the token.
 - Connected agents are known through presence: for as long as it runs, the bridge holds
   `GET /mcp/w/<id>/presence` open, describing itself in the query string (`name`, `version`,
