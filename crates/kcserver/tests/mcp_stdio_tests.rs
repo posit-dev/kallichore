@@ -174,6 +174,63 @@ async fn test_bridge_relays_using_the_environment() {
 }
 
 #[tokio::test]
+async fn test_bridge_relays_requests_that_skip_the_handshake() {
+    let server = TestServer::start().await;
+    let workspace = server.register_mcp_workspace("Discover", None).await;
+    let session = create_session(&server, "discover-session", &workspace.workspace_id).await;
+    let cwd = tempfile::tempdir().unwrap();
+
+    let mut agent = StdioAgent::spawn(
+        &[],
+        &[
+            ("POSITRON_MCP_URL", &workspace.url),
+            ("POSITRON_MCP_TOKEN", &workspace.token),
+        ],
+        cwd.path(),
+    );
+    let meta = json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientInfo": { "name": "discoverer", "version": "1.0.0" },
+        "io.modelcontextprotocol/clientCapabilities": {},
+    });
+
+    let discovered = agent
+        .request("server/discover", json!({ "_meta": meta }))
+        .await;
+    assert_eq!(
+        discovered["_meta"]["io.modelcontextprotocol/serverInfo"]["name"], "positron",
+        "{}",
+        discovered
+    );
+
+    let call = agent
+        .request(
+            "tools/call",
+            json!({ "name": "list_sessions", "arguments": {}, "_meta": meta }),
+        )
+        .await;
+    assert_eq!(
+        call["structuredContent"]["sessions"][0]["session_id"],
+        json!(session),
+        "{}",
+        call
+    );
+
+    // A method the server does not have is reported as such, not as Positron
+    // being unreachable.
+    let id = agent
+        .send_request(
+            "resources/read",
+            json!({ "uri": "file:///é", "_meta": meta }),
+        )
+        .await;
+    let reply = agent.response(id).await;
+    assert_eq!(reply["error"]["code"], -32601, "{}", reply);
+
+    assert!(agent.shut_down().await.success());
+}
+
+#[tokio::test]
 async fn test_bridge_finds_the_workspace_by_folder() {
     let server = TestServer::start().await;
     let first = server.register_mcp_workspace("First", None).await;
