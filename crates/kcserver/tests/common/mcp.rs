@@ -416,8 +416,8 @@ pub struct StdioAgent {
 
 impl StdioAgent {
     /// Start the bridge with the given arguments and environment, in the given
-    /// working directory. The Positron variables are cleared first, so the
-    /// bridge sees only what the test gives it.
+    /// working directory. The Positron and proxy variables are cleared first,
+    /// so the bridge sees only what the test gives it.
     pub fn spawn(args: &[&str], env: &[(&str, &str)], working_dir: &std::path::Path) -> Self {
         let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_kcserver"));
         command
@@ -427,6 +427,10 @@ impl StdioAgent {
             .env_remove("POSITRON_MCP_URL")
             .env_remove("POSITRON_MCP_TOKEN")
             .env_remove("POSITRON_MCP_CONNECTIONS")
+            .env_remove("http_proxy")
+            .env_remove("HTTP_PROXY")
+            .env_remove("all_proxy")
+            .env_remove("ALL_PROXY")
             .env("RUST_LOG", "debug")
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
