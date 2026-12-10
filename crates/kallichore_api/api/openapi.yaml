@@ -517,6 +517,10 @@ paths:
               schema:
                 $ref: "#/components/schemas/error"
           description: Error
+        "401":
+          content: {}
+          description: Unauthorized
+      security: []
       summary: Change the server configuration
   /mcp/workspaces:
     post:
@@ -612,6 +616,259 @@ paths:
           description: Workspace not found
       security: []
       summary: Upgrade to a WebSocket carrying the MCP frontend channel
+  /sessions/{session_id}/suspend:
+    post:
+      operationId: suspend-session
+      parameters:
+      - explode: false
+        in: path
+        name: session_id
+        required: true
+        schema:
+          type: string
+        style: simple
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/suspendSession"
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/suspendCheck"
+          description: Dry run result
+        "202":
+          content:
+            application/json:
+              schema: {}
+          description: Suspend started
+        "409":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/suspendCheck"
+          description: The session cannot be suspended
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/error"
+          description: Invalid request
+        "404":
+          content:
+            application/json: {}
+          description: Session not found
+        "401":
+          content: {}
+          description: Unauthorized
+      security: []
+      summary: Suspend a session
+  /sessions/{session_id}/suspend/cancel:
+    post:
+      operationId: cancel-suspend
+      parameters:
+      - explode: false
+        in: path
+        name: session_id
+        required: true
+        schema:
+          type: string
+        style: simple
+      responses:
+        "200":
+          content:
+            application/json:
+              schema: {}
+          description: Cancel requested
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/error"
+          description: Invalid request
+        "404":
+          content:
+            application/json: {}
+          description: Session not found
+        "401":
+          content: {}
+          description: Unauthorized
+      security: []
+      summary: Cancel a suspend in progress
+  /sessions/{session_id}/resume:
+    post:
+      operationId: resume-session
+      parameters:
+      - explode: false
+        in: path
+        name: session_id
+        required: true
+        schema:
+          type: string
+        style: simple
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/resumeSession"
+        required: false
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/resumeResult"
+          description: Resumed
+        "500":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/startupError"
+          description: Resume failed
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/error"
+          description: Invalid request
+        "404":
+          content:
+            application/json: {}
+          description: Session not found
+        "401":
+          content: {}
+          description: Unauthorized
+      security: []
+      summary: Resume a suspended session
+  /sessions/{session_id}/restore:
+    post:
+      operationId: restore-session
+      parameters:
+      - explode: false
+        in: path
+        name: session_id
+        required: true
+        schema:
+          type: string
+        style: simple
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/restoreAction"
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema: {}
+          description: Done
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/error"
+          description: Invalid request
+        "404":
+          content:
+            application/json: {}
+          description: Session not found
+        "401":
+          content: {}
+          description: Unauthorized
+      security: []
+      summary: Control the restore of a resumed session
+  /sessions/{session_id}/suspended_variables:
+    get:
+      operationId: get-suspended-variables
+      parameters:
+      - explode: false
+        in: path
+        name: session_id
+        required: true
+        schema:
+          type: string
+        style: simple
+      responses:
+        "200":
+          content:
+            application/json:
+              schema: {}
+          description: Saved variables
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/error"
+          description: Invalid request
+        "404":
+          content:
+            application/json: {}
+          description: Session not found
+        "401":
+          content: {}
+          description: Unauthorized
+      security: []
+      summary: Get the variables a suspended session saved
+  /suspend:
+    post:
+      operationId: suspend-all
+      parameters: []
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/suspendAll"
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/suspendAllResult"
+          description: Results
+        "409":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/suspendAllResult"
+          description: Refused (strict mode)
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/error"
+          description: Invalid request
+        "401":
+          content: {}
+          description: Unauthorized
+      security: []
+      summary: Suspend several sessions
+  /suspend_store:
+    get:
+      operationId: get-suspend-store
+      parameters: []
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/suspendStore"
+          description: The suspend store
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/error"
+          description: Suspend is not enabled
+        "401":
+          content: {}
+          description: Unauthorized
+      security: []
+      summary: Get the state of the suspend store
 components:
   responses:
     UnauthorizedError:
@@ -760,6 +1017,8 @@ components:
       - busy
       - offline
       - exited
+      - suspending
+      - suspended
       type: string
     interrupt_mode:
       description: The mechansim for interrupting the session
@@ -831,6 +1090,15 @@ components:
           description: "The MCP workspace creating the session, if the client has\
             \ registered one. The session belongs to that workspace: agents reach\
             \ it through that workspace's MCP endpoint and no other."
+          type: string
+        client_metadata:
+          description: Opaque data the client needs to rebuild the session after a
+            suspend. Stored and returned verbatim.
+          type: object
+        workspace_key:
+          description: "The client's key for the workspace the session belongs to,\
+            \ recorded with the session when it is suspended. Not the MCP workspace\
+            \ ID."
           type: string
       required:
       - argv
@@ -1029,14 +1297,60 @@ components:
     activeSession:
       example:
         process_id: 6
-        input_prompt: input_prompt
         continuation_prompt: continuation_prompt
+        language: language
+        working_directory: working_directory
+        argv:
+        - argv
+        - argv
+        notebook_uri: notebook_uri
+        execution_queue:
+          pending:
+          - "{}"
+          - "{}"
+          length: 1
+          active: "{}"
+        interrupt_mode: signal
+        resource_usage:
+          sampling_period_ms: 7
+          thread_count: 2
+          memory_bytes: 5
+          cpu_percent: 5
+          timestamp: 9
+        can_suspend: true
+        workspace_key: workspace_key
+        suspend:
+          reason: user
+          resume_attempts: 1
+          disk_bytes: 7
+          last_used: 2000-01-23T04:56:07.000+00:00
+          memory_bytes_at_suspend: 1
+          object_count: 1
+          progress: "{}"
+          last_error: last_error
+          state: suspending
+          suspended_at: 2000-01-23T04:56:07.000+00:00
+          skipped:
+          - reason: reason
+            name: name
+            type: type
+          - reason: reason
+            name: name
+            type: type
+        input_prompt: input_prompt
         busy_seconds: 2
+        restore:
+          current: "{}"
+          loaded_objects: 4
+          total_objects: 1
+          failed_objects: 5
+          pause_reason: user
+          total_bytes: 6
+          state: preparing
+          loaded_bytes: 7
         kernel_info: "{}"
         session_id: session_id
-        language: language
         started: 2000-01-23T04:56:07.000+00:00
-        working_directory: working_directory
         history:
         - output: output
           input: input
@@ -1063,28 +1377,13 @@ components:
             - traceback
           timestamp: 4
         display_name: display_name
-        argv:
-        - argv
-        - argv
         socket_path: socket_path
-        notebook_uri: notebook_uri
-        execution_queue:
-          pending:
-          - "{}"
-          - "{}"
-          length: 1
-          active: "{}"
-        interrupt_mode: signal
         connected: true
-        resource_usage:
-          sampling_period_ms: 7
-          thread_count: 2
-          memory_bytes: 5
-          cpu_percent: 5
-          timestamp: 9
+        instance_id: instance_id
         session_mode: console
         initial_env:
           key: initial_env
+        client_metadata: "{}"
         username: username
         status: uninitialized
         idle_seconds: 3
@@ -1166,6 +1465,22 @@ components:
           items:
             $ref: "#/components/schemas/executionHistoryEntry"
           type: array
+        can_suspend:
+          description: Whether the session supports suspend
+          type: boolean
+        workspace_key:
+          description: The client's key for the workspace the session belongs to
+          type: string
+        instance_id:
+          description: The server instance that suspended the session
+          type: string
+        client_metadata:
+          description: Opaque data supplied by the client
+          type: object
+        suspend:
+          $ref: "#/components/schemas/suspendInfo"
+        restore:
+          $ref: "#/components/schemas/restoreProgress"
       required:
       - argv
       - busy_seconds
@@ -1330,14 +1645,60 @@ components:
         total: 0
         sessions:
         - process_id: 6
-          input_prompt: input_prompt
           continuation_prompt: continuation_prompt
+          language: language
+          working_directory: working_directory
+          argv:
+          - argv
+          - argv
+          notebook_uri: notebook_uri
+          execution_queue:
+            pending:
+            - "{}"
+            - "{}"
+            length: 1
+            active: "{}"
+          interrupt_mode: signal
+          resource_usage:
+            sampling_period_ms: 7
+            thread_count: 2
+            memory_bytes: 5
+            cpu_percent: 5
+            timestamp: 9
+          can_suspend: true
+          workspace_key: workspace_key
+          suspend:
+            reason: user
+            resume_attempts: 1
+            disk_bytes: 7
+            last_used: 2000-01-23T04:56:07.000+00:00
+            memory_bytes_at_suspend: 1
+            object_count: 1
+            progress: "{}"
+            last_error: last_error
+            state: suspending
+            suspended_at: 2000-01-23T04:56:07.000+00:00
+            skipped:
+            - reason: reason
+              name: name
+              type: type
+            - reason: reason
+              name: name
+              type: type
+          input_prompt: input_prompt
           busy_seconds: 2
+          restore:
+            current: "{}"
+            loaded_objects: 4
+            total_objects: 1
+            failed_objects: 5
+            pause_reason: user
+            total_bytes: 6
+            state: preparing
+            loaded_bytes: 7
           kernel_info: "{}"
           session_id: session_id
-          language: language
           started: 2000-01-23T04:56:07.000+00:00
-          working_directory: working_directory
           history:
           - output: output
             input: input
@@ -1364,40 +1725,71 @@ components:
               - traceback
             timestamp: 4
           display_name: display_name
-          argv:
-          - argv
-          - argv
           socket_path: socket_path
-          notebook_uri: notebook_uri
-          execution_queue:
-            pending:
-            - "{}"
-            - "{}"
-            length: 1
-            active: "{}"
-          interrupt_mode: signal
           connected: true
-          resource_usage:
-            sampling_period_ms: 7
-            thread_count: 2
-            memory_bytes: 5
-            cpu_percent: 5
-            timestamp: 9
+          instance_id: instance_id
           session_mode: console
           initial_env:
             key: initial_env
+          client_metadata: "{}"
           username: username
           status: uninitialized
           idle_seconds: 3
         - process_id: 6
-          input_prompt: input_prompt
           continuation_prompt: continuation_prompt
+          language: language
+          working_directory: working_directory
+          argv:
+          - argv
+          - argv
+          notebook_uri: notebook_uri
+          execution_queue:
+            pending:
+            - "{}"
+            - "{}"
+            length: 1
+            active: "{}"
+          interrupt_mode: signal
+          resource_usage:
+            sampling_period_ms: 7
+            thread_count: 2
+            memory_bytes: 5
+            cpu_percent: 5
+            timestamp: 9
+          can_suspend: true
+          workspace_key: workspace_key
+          suspend:
+            reason: user
+            resume_attempts: 1
+            disk_bytes: 7
+            last_used: 2000-01-23T04:56:07.000+00:00
+            memory_bytes_at_suspend: 1
+            object_count: 1
+            progress: "{}"
+            last_error: last_error
+            state: suspending
+            suspended_at: 2000-01-23T04:56:07.000+00:00
+            skipped:
+            - reason: reason
+              name: name
+              type: type
+            - reason: reason
+              name: name
+              type: type
+          input_prompt: input_prompt
           busy_seconds: 2
+          restore:
+            current: "{}"
+            loaded_objects: 4
+            total_objects: 1
+            failed_objects: 5
+            pause_reason: user
+            total_bytes: 6
+            state: preparing
+            loaded_bytes: 7
           kernel_info: "{}"
           session_id: session_id
-          language: language
           started: 2000-01-23T04:56:07.000+00:00
-          working_directory: working_directory
           history:
           - output: output
             input: input
@@ -1424,28 +1816,13 @@ components:
               - traceback
             timestamp: 4
           display_name: display_name
-          argv:
-          - argv
-          - argv
           socket_path: socket_path
-          notebook_uri: notebook_uri
-          execution_queue:
-            pending:
-            - "{}"
-            - "{}"
-            length: 1
-            active: "{}"
-          interrupt_mode: signal
           connected: true
-          resource_usage:
-            sampling_period_ms: 7
-            thread_count: 2
-            memory_bytes: 5
-            cpu_percent: 5
-            timestamp: 9
+          instance_id: instance_id
           session_mode: console
           initial_env:
             key: initial_env
+          client_metadata: "{}"
           username: username
           status: uninitialized
           idle_seconds: 3
@@ -1748,6 +2125,375 @@ components:
       - timestamp
       - truncated
       type: object
+    suspendReason:
+      description: Why a session is being suspended
+      enum:
+      - user
+      - idle
+      - shutdown
+      - host
+      type: string
+    unserializableAction:
+      description: What to do with objects that cannot be saved
+      enum:
+      - skip
+      - block
+      type: string
+    blocker:
+      description: Something that prevents a session from being suspended
+      example:
+        kind: kind
+        objects:
+        - objects
+        - objects
+        message: message
+      properties:
+        kind:
+          description: "unsupported, busy, prompt, child_processes, unserializable,\
+            \ cache_full, disk_full or other"
+          type: string
+        message:
+          description: "A description of the blocker, readable by an end user"
+          type: string
+        objects:
+          description: "The names of the objects involved, if any"
+          items:
+            type: string
+          type: array
+      required:
+      - kind
+      - message
+      type: object
+    skippedObject:
+      description: An object that was not saved
+      example:
+        reason: reason
+        name: name
+        type: type
+      properties:
+        name:
+          type: string
+        type:
+          type: string
+        reason:
+          type: string
+      required:
+      - name
+      type: object
+    suspendInfo:
+      description: Information about a suspended or suspending session
+      example:
+        reason: user
+        resume_attempts: 1
+        disk_bytes: 7
+        last_used: 2000-01-23T04:56:07.000+00:00
+        memory_bytes_at_suspend: 1
+        object_count: 1
+        progress: "{}"
+        last_error: last_error
+        state: suspending
+        suspended_at: 2000-01-23T04:56:07.000+00:00
+        skipped:
+        - reason: reason
+          name: name
+          type: type
+        - reason: reason
+          name: name
+          type: type
+      properties:
+        reason:
+          $ref: "#/components/schemas/suspendReason"
+        suspended_at:
+          format: date-time
+          type: string
+        last_used:
+          format: date-time
+          type: string
+        disk_bytes:
+          format: int64
+          type: integer
+        memory_bytes_at_suspend:
+          format: int64
+          type: integer
+        object_count:
+          format: int64
+          type: integer
+        skipped:
+          items:
+            $ref: "#/components/schemas/skippedObject"
+          type: array
+        resume_attempts:
+          type: integer
+        last_error:
+          type: string
+        progress:
+          description: "The kernel's last suspend_progress message, while suspending"
+          type: object
+        state:
+          $ref: "#/components/schemas/suspendInfo_state"
+      required:
+      - reason
+      type: object
+    restoreProgress:
+      description: Progress of a restore after a resume
+      example:
+        current: "{}"
+        loaded_objects: 4
+        total_objects: 1
+        failed_objects: 5
+        pause_reason: user
+        total_bytes: 6
+        state: preparing
+        loaded_bytes: 7
+      properties:
+        state:
+          $ref: "#/components/schemas/restoreProgress_state"
+        pause_reason:
+          $ref: "#/components/schemas/restoreProgress_pause_reason"
+        total_bytes:
+          format: int64
+          type: integer
+        loaded_bytes:
+          format: int64
+          type: integer
+        total_objects:
+          format: int64
+          type: integer
+        loaded_objects:
+          format: int64
+          type: integer
+        failed_objects:
+          format: int64
+          type: integer
+        current:
+          description: "The object being loaded: name and bytes"
+          type: object
+      required:
+      - failed_objects
+      - loaded_bytes
+      - loaded_objects
+      - state
+      - total_bytes
+      - total_objects
+      type: object
+    suspendSession:
+      description: A request to suspend a session
+      properties:
+        reason:
+          $ref: "#/components/schemas/suspendReason"
+        dry_run:
+          description: Only check for blockers and estimate the size
+          type: boolean
+        allow_child_processes:
+          description: Suspend even if the kernel has child processes
+          type: boolean
+        unserializable:
+          $ref: "#/components/schemas/unserializableAction"
+      required:
+      - reason
+      type: object
+    suspendCheck:
+      description: Whether a session can be suspended
+      example:
+        estimate_bytes: 0
+        object_count: 6
+        blockers:
+        - kind: kind
+          objects:
+          - objects
+          - objects
+          message: message
+        - kind: kind
+          objects:
+          - objects
+          - objects
+          message: message
+      properties:
+        blockers:
+          items:
+            $ref: "#/components/schemas/blocker"
+          type: array
+        estimate_bytes:
+          format: int64
+          type: integer
+        object_count:
+          format: int64
+          type: integer
+      required:
+      - blockers
+      type: object
+    resumeSession:
+      description: A request to resume a suspended session
+      properties:
+        launch:
+          $ref: "#/components/schemas/newSession"
+        background:
+          description: Start loading every object in the background once the session
+            is ready
+          type: boolean
+        client_metadata:
+          description: Replaces the stored client metadata
+          type: object
+      type: object
+    resumeResult:
+      description: The result of resuming a session
+      example:
+        restore:
+          current: "{}"
+          loaded_objects: 4
+          total_objects: 1
+          failed_objects: 5
+          pause_reason: user
+          total_bytes: 6
+          state: preparing
+          loaded_bytes: 7
+        kernel_info: "{}"
+        warnings:
+        - warnings
+        - warnings
+      properties:
+        kernel_info:
+          type: object
+        restore:
+          $ref: "#/components/schemas/restoreProgress"
+        warnings:
+          items:
+            type: string
+          type: array
+      required:
+      - kernel_info
+      - restore
+      type: object
+    restoreAction:
+      description: A request to control the restore of a resumed session
+      properties:
+        action:
+          $ref: "#/components/schemas/restoreAction_action"
+        names:
+          items:
+            type: string
+          type: array
+      required:
+      - action
+      type: object
+    suspendAll:
+      description: A request to suspend several sessions
+      properties:
+        session_ids:
+          description: The sessions to suspend; all running sessions if omitted
+          items:
+            type: string
+          type: array
+        mode:
+          $ref: "#/components/schemas/suspendAll_mode"
+        reason:
+          $ref: "#/components/schemas/suspendReason"
+        shutdown:
+          description: "In best_effort mode, shut down sessions that cannot be suspended"
+          type: boolean
+      required:
+      - mode
+      - reason
+      type: object
+    sessionSuspendResult:
+      example:
+        session_id: session_id
+        blockers:
+        - kind: kind
+          objects:
+          - objects
+          - objects
+          message: message
+        - kind: kind
+          objects:
+          - objects
+          - objects
+          message: message
+        error: error
+        status: suspended
+      properties:
+        session_id:
+          type: string
+        status:
+          $ref: "#/components/schemas/sessionSuspendResult_status"
+        blockers:
+          items:
+            $ref: "#/components/schemas/blocker"
+          type: array
+        error:
+          type: string
+      required:
+      - session_id
+      - status
+      type: object
+    suspendAllResult:
+      example:
+        results:
+        - session_id: session_id
+          blockers:
+          - kind: kind
+            objects:
+            - objects
+            - objects
+            message: message
+          - kind: kind
+            objects:
+            - objects
+            - objects
+            message: message
+          error: error
+          status: suspended
+        - session_id: session_id
+          blockers:
+          - kind: kind
+            objects:
+            - objects
+            - objects
+            message: message
+          - kind: kind
+            objects:
+            - objects
+            - objects
+            message: message
+          error: error
+          status: suspended
+      properties:
+        results:
+          items:
+            $ref: "#/components/schemas/sessionSuspendResult"
+          type: array
+      required:
+      - results
+      type: object
+    suspendStore:
+      description: The suspend store
+      example:
+        path: path
+        used_bytes: 0
+        session_count: 5
+        free_disk_bytes: 1
+        max_bytes: 6
+      properties:
+        path:
+          type: string
+        used_bytes:
+          format: int64
+          type: integer
+        max_bytes:
+          format: int64
+          type: integer
+        free_disk_bytes:
+          format: int64
+          type: integer
+        session_count:
+          type: integer
+      required:
+      - free_disk_bytes
+      - max_bytes
+      - path
+      - session_count
+      - used_bytes
+      type: object
     new_session_200_response:
       example:
         session_id: session_id
@@ -1779,6 +2525,47 @@ components:
       - info
       - warn
       - error
+      type: string
+    suspendInfo_state:
+      description: The state recorded in the suspend store. A session another supervisor
+        is suspending or resuming is listed with its recorded state and cannot be
+        resumed or changed from here.
+      enum:
+      - suspending
+      - suspended
+      - resuming
+      type: string
+    restoreProgress_state:
+      enum:
+      - preparing
+      - loading
+      - paused
+      - complete
+      - failed
+      type: string
+    restoreProgress_pause_reason:
+      enum:
+      - user
+      - low_memory
+      - interrupted
+      type: string
+    restoreAction_action:
+      enum:
+      - load
+      - pause
+      - discard
+      type: string
+    suspendAll_mode:
+      enum:
+      - strict
+      - best_effort
+      type: string
+    sessionSuspendResult_status:
+      enum:
+      - suspended
+      - failed
+      - blocked
+      - shut_down
       type: string
   securitySchemes:
     bearerAuth:

@@ -9,6 +9,7 @@
 //! Wraps Jupyter kernel sessions.
 
 mod connection;
+mod control;
 mod environment;
 mod execute;
 mod handshake;
@@ -420,6 +421,13 @@ impl KernelSession {
 
     /// Interrupt the kernel.
     pub async fn interrupt(&self) -> Result<(), anyhow::Error> {
+        // An interrupt pauses background loading (protocol spec 4.3)
+        if let Some(restore) = self.state.write().await.restore.as_mut() {
+            if restore.state == models::RestoreProgressState::Loading {
+                restore.state = models::RestoreProgressState::Paused;
+                restore.pause_reason = Some(models::RestoreProgressPauseReason::Interrupted);
+            }
+        }
         let lifecycle = self.lifecycle_manager();
         lifecycle
             .interrupt(
@@ -581,6 +589,18 @@ impl KernelSession {
             history: Some(state.history.recent(RECENT_ENTRIES)),
             socket_path: state.client_socket_path.clone(),
             kernel_info: state.kernel_info.clone().unwrap_or(serde_json::json!({})),
+            can_suspend: Some(
+                crate::suspend::store().is_some()
+                    && crate::suspend::session::supports_suspend(&state),
+            ),
+            workspace_key: self.model.workspace_key.clone(),
+            instance_id: state
+                .suspend_info
+                .as_ref()
+                .and_then(|_| crate::suspend::store()?.instance_id.clone()),
+            client_metadata: self.model.client_metadata.clone(),
+            suspend: state.suspend_info.clone(),
+            restore: state.restore.clone(),
         }
     }
 

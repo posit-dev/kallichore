@@ -14,7 +14,7 @@ To see how to make this your own, look here:
 [README]((https://openapi-generator.tech))
 
 - API version: 1.0.0
-- Build date: 2026-09-22T17:26:36.302813-07:00[America/Los_Angeles]
+- Build date: 2026-12-09T15:35:21.179862-08:00[America/Los_Angeles]
 - Generator version: 7.17.0
 
 For more information, please visit [https://posit.co](https://posit.co)
@@ -88,19 +88,23 @@ To run a client, follow one of the following simple steps:
 
 ```
 cargo run --example client GetServerConfiguration
+cargo run --example client GetSuspendStore
 cargo run --example client ListSessions
 cargo run --example client ServerStatus
 cargo run --example client ShutdownServer
+cargo run --example client CancelSuspend
 cargo run --example client ChannelsUpgrade
 cargo run --example client ConnectionInfo
 cargo run --example client DeleteSession
 cargo run --example client DeregisterMcpWorkspace
 cargo run --example client GetSession
 cargo run --example client GetSessionHistory
+cargo run --example client GetSuspendedVariables
 cargo run --example client InterruptSession
 cargo run --example client KillSession
 cargo run --example client McpWorkspaceChannel
 cargo run --example client RestartSession
+cargo run --example client ResumeSession
 cargo run --example client StartSession
 ```
 
@@ -139,13 +143,16 @@ Method | HTTP request | Description
 ------------- | ------------- | -------------
 [**client-heartbeat**](docs/default_api.md#client-heartbeat) | **POST** /client_heartbeat | Notify the server that a client is connected
 [**get-server-configuration**](docs/default_api.md#get-server-configuration) | **GET** /server_configuration | Get the server configuration
+[**get-suspend-store**](docs/default_api.md#get-suspend-store) | **GET** /suspend_store | Get the state of the suspend store
 [**list-sessions**](docs/default_api.md#list-sessions) | **GET** /sessions | List active sessions
 [**new-session**](docs/default_api.md#new-session) | **PUT** /sessions | Create a new session
 [**register-mcp-workspace**](docs/default_api.md#register-mcp-workspace) | **POST** /mcp/workspaces | Register a Positron workspace with the MCP server
 [**server-status**](docs/default_api.md#server-status) | **GET** /status | Get server status and information
 [**set-server-configuration**](docs/default_api.md#set-server-configuration) | **POST** /server_configuration | Change the server configuration
 [**shutdown-server**](docs/default_api.md#shutdown-server) | **POST** /shutdown | Shut down all sessions and the server itself
+[**suspend-all**](docs/default_api.md#suspend-all) | **POST** /suspend | Suspend several sessions
 [**adopt-session**](docs/default_api.md#adopt-session) | **PUT** /sessions/{session_id}/adopt | Adopt an existing session
+[**cancel-suspend**](docs/default_api.md#cancel-suspend) | **POST** /sessions/{session_id}/suspend/cancel | Cancel a suspend in progress
 [**channels-upgrade**](docs/default_api.md#channels-upgrade) | **GET** /sessions/{session_id}/channels | Upgrade to a WebSocket or domain socket for channel communication
 [**connection-info**](docs/default_api.md#connection-info) | **GET** /sessions/{session_id}/connection_info | Get Jupyter connection information for the session
 [**delete-session**](docs/default_api.md#delete-session) | **DELETE** /sessions/{session_id} | Delete session
@@ -153,16 +160,21 @@ Method | HTTP request | Description
 [**execute-code**](docs/default_api.md#execute-code) | **POST** /sessions/{session_id}/execute | Execute code and return results
 [**get-session**](docs/default_api.md#get-session) | **GET** /sessions/{session_id} | Get session details
 [**get-session-history**](docs/default_api.md#get-session-history) | **GET** /sessions/{session_id}/history | Get the session's execution history
+[**get-suspended-variables**](docs/default_api.md#get-suspended-variables) | **GET** /sessions/{session_id}/suspended_variables | Get the variables a suspended session saved
 [**interrupt-session**](docs/default_api.md#interrupt-session) | **POST** /sessions/{session_id}/interrupt | Interrupt session
 [**kill-session**](docs/default_api.md#kill-session) | **POST** /sessions/{session_id}/kill | Force quit session
 [**mcp-workspace-channel**](docs/default_api.md#mcp-workspace-channel) | **GET** /mcp/workspaces/{workspace_id}/channel | Upgrade to a WebSocket carrying the MCP frontend channel
 [**restart-session**](docs/default_api.md#restart-session) | **POST** /sessions/{session_id}/restart | Restart a session
+[**restore-session**](docs/default_api.md#restore-session) | **POST** /sessions/{session_id}/restore | Control the restore of a resumed session
+[**resume-session**](docs/default_api.md#resume-session) | **POST** /sessions/{session_id}/resume | Resume a suspended session
 [**start-session**](docs/default_api.md#start-session) | **POST** /sessions/{session_id}/start | Start a session
+[**suspend-session**](docs/default_api.md#suspend-session) | **POST** /sessions/{session_id}/suspend | Suspend a session
 
 
 ## Documentation For Models
 
  - [ActiveSession](docs/ActiveSession.md)
+ - [Blocker](docs/Blocker.md)
  - [ClientHeartbeat](docs/ClientHeartbeat.md)
  - [ConnectionInfo](docs/ConnectionInfo.md)
  - [Error](docs/Error.md)
@@ -184,14 +196,34 @@ Method | HTTP request | Description
  - [NewSession200Response](docs/NewSession200Response.md)
  - [ResourceUsage](docs/ResourceUsage.md)
  - [RestartSession](docs/RestartSession.md)
+ - [RestoreAction](docs/RestoreAction.md)
+ - [RestoreActionAction](docs/RestoreActionAction.md)
+ - [RestoreProgress](docs/RestoreProgress.md)
+ - [RestoreProgressPauseReason](docs/RestoreProgressPauseReason.md)
+ - [RestoreProgressState](docs/RestoreProgressState.md)
+ - [ResumeResult](docs/ResumeResult.md)
+ - [ResumeSession](docs/ResumeSession.md)
  - [ServerConfiguration](docs/ServerConfiguration.md)
  - [ServerConfigurationLogLevel](docs/ServerConfigurationLogLevel.md)
  - [ServerStatus](docs/ServerStatus.md)
  - [SessionList](docs/SessionList.md)
  - [SessionMode](docs/SessionMode.md)
+ - [SessionSuspendResult](docs/SessionSuspendResult.md)
+ - [SessionSuspendResultStatus](docs/SessionSuspendResultStatus.md)
+ - [SkippedObject](docs/SkippedObject.md)
  - [StartupEnvironment](docs/StartupEnvironment.md)
  - [StartupError](docs/StartupError.md)
  - [Status](docs/Status.md)
+ - [SuspendAll](docs/SuspendAll.md)
+ - [SuspendAllMode](docs/SuspendAllMode.md)
+ - [SuspendAllResult](docs/SuspendAllResult.md)
+ - [SuspendCheck](docs/SuspendCheck.md)
+ - [SuspendInfo](docs/SuspendInfo.md)
+ - [SuspendInfoState](docs/SuspendInfoState.md)
+ - [SuspendReason](docs/SuspendReason.md)
+ - [SuspendSession](docs/SuspendSession.md)
+ - [SuspendStore](docs/SuspendStore.md)
+ - [UnserializableAction](docs/UnserializableAction.md)
  - [VarAction](docs/VarAction.md)
  - [VarActionType](docs/VarActionType.md)
 

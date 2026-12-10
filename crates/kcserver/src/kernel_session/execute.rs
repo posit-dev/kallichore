@@ -213,7 +213,10 @@ impl KernelSession {
                     }
                     tokio::time::sleep(READY_POLL_INTERVAL).await;
                 }
-                models::Status::Offline | models::Status::Exited => {
+                models::Status::Offline
+                | models::Status::Exited
+                | models::Status::Suspending
+                | models::Status::Suspended => {
                     return Err(ExecuteError::NotReady(format!(
                         "Session is in '{}' state; must be idle or busy to execute code",
                         status

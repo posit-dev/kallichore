@@ -1,0 +1,763 @@
+//
+// suspend_test.rs
+//
+// Copyright (C) 2026 Posit Software, PBC. All rights reserved.
+// Licensed under the Elastic License 2.0. See LICENSE.txt for license information.
+//
+
+//! Suspending and resuming sessions, against `suspend_test_kernel.py`.
+
+#![cfg(unix)]
+
+#[path = "common/mod.rs"]
+mod common;
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use common::test_utils::{
+    create_session_with_client, create_test_session, get_python_executable, is_ipykernel_available,
+    ClientContext,
+};
+use common::transport::CommunicationChannel;
+use common::TestServer;
+use kallichore_api::models::{
+    self, ActiveSession, ExecuteRequest, RestoreAction, RestoreActionAction, ResumeSession,
+    SessionSuspendResultStatus, Status, SuspendAll, SuspendAllMode, SuspendReason, SuspendSession,
+    UnserializableAction, VarAction, VarActionType,
+};
+use kallichore_api::{
+    ApiNoContext, ExecuteCodeResponse, GetSessionResponse, ListSessionsResponse,
+    RestoreSessionResponse, ResumeSessionResponse, StartSessionResponse, SuspendAllResponse,
+    SuspendSessionResponse,
+};
+use kcshared::jupyter_message::{JupyterChannel, JupyterMessage, JupyterMessageHeader};
+use kcshared::websocket_message::WebsocketMessage;
+use serde_json::json;
+use tempfile::TempDir;
+use uuid::Uuid;
+
+type Client = Box<dyn ApiNoContext<ClientContext> + Send + Sync>;
+
+async fn python() -> Option<String> {
+    if !is_ipykernel_available().await {
+        println!("Skipping: ipykernel not available");
+        return None;
+    }
+    get_python_executable().await
+}
+
+async fn server(store: &Path, extra: &[&str]) -> TestServer {
+    let mut args = vec!["--suspend-dir", store.to_str().unwrap()];
+    args.extend_from_slice(extra);
+    TestServer::start_http_with_args(&args).await
+}
+
+fn store_dir() -> (TempDir, PathBuf) {
+    let tmp = TempDir::new().unwrap();
+    let store = tmp.path().join("store");
+    (tmp, store)
+}
+
+fn test_kernel_session(id: &str, python: &str, env: &[(&str, &str)]) -> models::NewSession {
+    let mut session = create_test_session(id.to_string(), python);
+    session.argv = vec![
+        python.to_string(),
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/suspend_test_kernel.py")
+            .to_string_lossy()
+            .to_string(),
+        "-f".to_string(),
+        "{connection_file}".to_string(),
+    ];
+    session.workspace_key = Some("file:///proj".to_string());
+    session.client_metadata = Some(json!({ "sessionName": "test" }));
+    session.env = env
+        .iter()
+        .map(|(name, value)| VarAction {
+            action: VarActionType::Replace,
+            name: name.to_string(),
+            value: value.to_string(),
+        })
+        .collect();
+    session
+}
+
+async fn start(client: &Client, session: models::NewSession) -> String {
+    let id = session.session_id.clone();
+    create_session_with_client(client, session).await;
+    match client.start_session(id.clone()).await.unwrap() {
+        StartSessionResponse::Started(_) => {}
+        other => panic!("start failed: {:?}", other),
+    }
+    wait_for(client, &id, "idle", |s| s.status == Status::Idle).await;
+    id
+}
+
+async fn start_test_kernel(client: &Client, python: &str, env: &[(&str, &str)]) -> String {
+    let id = format!("suspend-{}", Uuid::new_v4());
+    start(client, test_kernel_session(&id, python, env)).await
+}
+
+async fn session(client: &Client, id: &str) -> ActiveSession {
+    match client.get_session(id.to_string()).await.unwrap() {
+        GetSessionResponse::SessionDetails(s) => s,
+        other => panic!("get_session: {:?}", other),
+    }
+}
+
+async fn wait_for<F: Fn(&ActiveSession) -> bool>(
+    client: &Client,
+    id: &str,
+    what: &str,
+    f: F,
+) -> ActiveSession {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let s = session(client, id).await;
+        if f(&s) {
+            return s;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {}; status {:?}, suspend {:?}, restore {:?}",
+            what,
+            s.status,
+            s.suspend,
+            s.restore
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+async fn execute(client: &Client, id: &str, code: &str) -> String {
+    match client
+        .execute_code(id.to_string(), ExecuteRequest::new(code.to_string()))
+        .await
+        .unwrap()
+    {
+        ExecuteCodeResponse::ExecutionCompleted(reply) => {
+            assert_eq!(
+                reply.status,
+                models::ExecuteReplyStatus::Ok,
+                "{:?}",
+                reply.error_name
+            );
+            reply.output.iter().filter_map(|o| o.text.clone()).collect()
+        }
+        other => panic!("execute: {:?}", other),
+    }
+}
+
+fn suspend_req() -> SuspendSession {
+    SuspendSession::new(SuspendReason::User)
+}
+
+async fn suspend(client: &Client, id: &str) -> ActiveSession {
+    match client
+        .suspend_session(id.to_string(), suspend_req())
+        .await
+        .unwrap()
+    {
+        SuspendSessionResponse::SuspendStarted(_) => {}
+        other => panic!("suspend: {:?}", other),
+    }
+    wait_for(client, id, "suspended", |s| {
+        s.status == Status::Suspended
+            && s.suspend.as_ref().is_some_and(|i| i.suspended_at.is_some())
+    })
+    .await
+}
+
+async fn resume(client: &Client, id: &str, req: Option<ResumeSession>) -> models::ResumeResult {
+    match client.resume_session(id.to_string(), req).await.unwrap() {
+        ResumeSessionResponse::Resumed(r) => r,
+        other => panic!("resume: {:?}", other),
+    }
+}
+
+fn session_dir(store: &Path, id: &str) -> PathBuf {
+    store.join("sessions").join(id)
+}
+
+#[tokio::test]
+async fn test_suspend_resume_round_trip() {
+    let Some(python) = python().await else { return };
+    let (_tmp, store) = store_dir();
+    let server = server(&store, &[]).await;
+    let client = server.create_client().await;
+    let id = start_test_kernel(&client, &python, &[]).await;
+    assert_eq!(session(&client, &id).await.can_suspend, Some(true));
+
+    execute(&client, &id, "x = 41\ny = [1, 2]\nz = y\nf = lambda: 1").await;
+    let s = suspend(&client, &id).await;
+
+    // The record, the kernel's data, and what clients see
+    let record: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(session_dir(&store, &id).join("session.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(record["state"], "suspended");
+    assert_eq!(record["workspace_id"], "file:///proj");
+    assert_eq!(record["client_metadata"]["sessionName"], "test");
+    assert!(!session_dir(&store, &id).join("lock").exists());
+    let info = s.suspend.unwrap();
+    assert_eq!(info.reason, SuspendReason::User);
+    assert_eq!(info.object_count, Some(3));
+    assert_eq!(info.skipped.unwrap()[0].name, "f");
+    assert!(info.disk_bytes.unwrap() > 0);
+    assert_eq!(s.process_id, None);
+    let variables = match client.get_suspended_variables(id.clone()).await.unwrap() {
+        kallichore_api::GetSuspendedVariablesResponse::SavedVariables(v) => v,
+        other => panic!("{:?}", other),
+    };
+    assert_eq!(variables["variables"].as_array().unwrap().len(), 3);
+
+    // Anything that needs a process is refused
+    match client.start_session(id.clone()).await.unwrap() {
+        StartSessionResponse::StartFailed(_) => {}
+        other => panic!("start of a suspended session: {:?}", other),
+    }
+
+    let result = resume(&client, &id, None).await;
+    assert_eq!(result.restore.total_objects, 3);
+    let s = session(&client, &id).await;
+    assert_eq!(s.status, Status::Idle);
+    assert!(s.restore.is_some());
+
+    // A cell loads what it mentions; the rest loads in the background
+    assert_eq!(execute(&client, &id, "print(x + 1)").await.trim(), "42");
+    match client
+        .restore_session(id.clone(), RestoreAction::new(RestoreActionAction::Load))
+        .await
+        .unwrap()
+    {
+        RestoreSessionResponse::Done(_) => {}
+        other => panic!("load: {:?}", other),
+    }
+    wait_for(&client, &id, "restore complete", |s| s.restore.is_none()).await;
+    assert!(!session_dir(&store, &id).exists(), "snapshot not deleted");
+    assert_eq!(execute(&client, &id, "print(y == z)").await.trim(), "True");
+}
+
+#[tokio::test]
+async fn test_resume_in_another_server() {
+    let Some(python) = python().await else { return };
+    let (_tmp, store) = store_dir();
+    let id = {
+        let server = server(&store, &[]).await;
+        let client = server.create_client().await;
+        let id = start_test_kernel(&client, &python, &[]).await;
+        execute(&client, &id, "x = 'kept'").await;
+        suspend(&client, &id).await;
+        id
+    };
+
+    // A new server finds the session in the store
+    let server = server(&store, &[]).await;
+    let client = server.create_client().await;
+    let listed = match client.list_sessions().await.unwrap() {
+        ListSessionsResponse::ListOfActiveSessions(list) => list.sessions,
+    };
+    let s = listed.iter().find(|s| s.session_id == id).expect("listed");
+    assert_eq!(s.status, Status::Suspended);
+    assert_eq!(s.workspace_key.as_deref(), Some("file:///proj"));
+
+    let mut req = ResumeSession::new();
+    req.background = Some(true);
+    resume(&client, &id, Some(req)).await;
+    wait_for(&client, &id, "restore complete", |s| s.restore.is_none()).await;
+    assert_eq!(execute(&client, &id, "print(x)").await.trim(), "kept");
+}
+
+#[tokio::test]
+async fn test_cancel_suspend() {
+    let Some(python) = python().await else { return };
+    let (_tmp, store) = store_dir();
+    let server = server(&store, &[]).await;
+    let client = server.create_client().await;
+    let id = start_test_kernel(&client, &python, &[("SUSPEND_TEST_SAVE_DELAY", "1")]).await;
+    execute(&client, &id, "a = 1\nb = 2\nc = 3\nd = 4").await;
+
+    match client
+        .suspend_session(id.clone(), suspend_req())
+        .await
+        .unwrap()
+    {
+        SuspendSessionResponse::SuspendStarted(_) => {}
+        other => panic!("suspend: {:?}", other),
+    }
+    wait_for(&client, &id, "progress", |s| {
+        s.suspend.as_ref().is_some_and(|i| i.progress.is_some())
+    })
+    .await;
+    assert!(session_dir(&store, &id).exists());
+    match client.cancel_suspend(id.clone()).await.unwrap() {
+        kallichore_api::CancelSuspendResponse::CancelRequested(_) => {}
+        other => panic!("cancel: {:?}", other),
+    }
+
+    wait_for(&client, &id, "idle", |s| s.status == Status::Idle).await;
+    assert!(
+        !session_dir(&store, &id).exists(),
+        "partial data left behind"
+    );
+    assert_eq!(execute(&client, &id, "print(a + d)").await.trim(), "5");
+}
+
+#[tokio::test]
+async fn test_kernel_death_mid_suspend() {
+    let Some(python) = python().await else { return };
+    let (_tmp, store) = store_dir();
+    let server = server(&store, &[]).await;
+    let client = server.create_client().await;
+    let id = start_test_kernel(&client, &python, &[("SUSPEND_TEST_DIE_ON_SAVE", "1")]).await;
+    execute(&client, &id, "a = 1").await;
+    match client
+        .suspend_session(id.clone(), suspend_req())
+        .await
+        .unwrap()
+    {
+        SuspendSessionResponse::SuspendStarted(_) => {}
+        other => panic!("suspend: {:?}", other),
+    }
+    wait_for(&client, &id, "exited", |s| s.status == Status::Exited).await;
+    // Give the suspend task a moment to clean up after the exit
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!session_dir(&store, &id).exists());
+}
+
+#[tokio::test]
+async fn test_kernel_death_mid_restore() {
+    let Some(python) = python().await else { return };
+    let (_tmp, store) = store_dir();
+    let server = server(&store, &[]).await;
+    let client = server.create_client().await;
+    let session = test_kernel_session(
+        &format!("suspend-{}", Uuid::new_v4()),
+        &python,
+        &[("SUSPEND_TEST_DIE_ON_LOAD", "big")],
+    );
+    let mut fresh = session.clone();
+    fresh.env = vec![];
+    let id = start(&client, session).await;
+    execute(&client, &id, "small = 1\nbig = 'x' * 1000").await;
+    suspend(&client, &id).await;
+
+    resume(&client, &id, None).await;
+    assert_eq!(execute(&client, &id, "print(small)").await.trim(), "1");
+    let _ = client
+        .execute_code(
+            id.clone(),
+            ExecuteRequest::new("print(len(big))".to_string()),
+        )
+        .await;
+    let s = wait_for(&client, &id, "suspended again", |s| {
+        s.status == Status::Suspended && s.restore.is_none()
+    })
+    .await;
+    let info = s.suspend.unwrap();
+    assert_eq!(info.resume_attempts, Some(1));
+    assert!(
+        info.last_error.as_deref().unwrap_or("").contains("big"),
+        "{:?}",
+        info.last_error
+    );
+    assert!(session_dir(&store, &id).exists(), "snapshot must survive");
+
+    // Resuming with a launch spec that works restores everything
+    let mut req = ResumeSession::new();
+    req.launch = Some(fresh);
+    req.background = Some(true);
+    resume(&client, &id, Some(req)).await;
+    wait_for(&client, &id, "restore complete", |s| s.restore.is_none()).await;
+    assert_eq!(
+        execute(&client, &id, "print(len(big))").await.trim(),
+        "1000"
+    );
+}
+
+#[tokio::test]
+async fn test_stale_records_recovered_at_startup() {
+    let (_tmp, store) = store_dir();
+    let dead_pid = 999_999;
+    let host = {
+        let output = std::process::Command::new("hostname").output().unwrap();
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    };
+    let write = |id: &str, state: &str| {
+        let dir = session_dir(&store, id);
+        std::fs::create_dir_all(dir.join("kernel-1")).unwrap();
+        let mut record = json!({
+            "version": 1, "session_id": id, "state": state, "reason": "user",
+            "workspace_id": null, "instance_id": null, "client_metadata": null,
+            "launch": serde_json::to_value(create_test_session(id.to_string(), "python3")).unwrap(),
+            "language": "python", "display_name": "Test", "session_mode": "console",
+            "notebook_uri": null, "input_prompt": ">", "continuation_prompt": "+",
+            "kernel_info": {}, "created": "2026-12-01T00:00:00Z", "last_used": "2026-12-01T00:00:00Z",
+            "suspended_at": "2026-12-01T00:00:00Z", "kernel_dir": "kernel-1", "disk_bytes": 10,
+            "memory_bytes_at_suspend": null, "object_count": 1, "skipped": [],
+            "resume_attempts": 0, "last_error": null, "restore": null,
+            "future_field": "kept",
+        });
+        record["state"] = json!(state);
+        std::fs::write(dir.join("session.json"), record.to_string()).unwrap();
+        let lock = json!({
+            "server_id": "gone", "pid": dead_pid, "host": host,
+            "acquired": "2026-12-01T00:00:00Z", "heartbeat": chrono::Utc::now(),
+        });
+        std::fs::write(dir.join("lock"), lock.to_string()).unwrap();
+    };
+    write("was-resuming", "resuming");
+    write("was-suspending", "suspending");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    let server = server(&store, &[]).await;
+    let client = server.create_client().await;
+    let s = session(&client, "was-resuming").await;
+    assert_eq!(s.status, Status::Suspended);
+    assert_eq!(
+        s.suspend.unwrap().last_error.as_deref(),
+        Some("Interrupted while resuming")
+    );
+    let record: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(session_dir(&store, "was-resuming").join("session.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(record["future_field"], "kept");
+    assert!(!session_dir(&store, "was-resuming").join("lock").exists());
+    assert!(!session_dir(&store, "was-suspending").exists());
+
+    // Deleting a suspended session deletes its snapshot
+    match client
+        .delete_session("was-resuming".to_string())
+        .await
+        .unwrap()
+    {
+        kallichore_api::DeleteSessionResponse::SessionDeleted(_) => {}
+        other => panic!("delete: {:?}", other),
+    }
+    assert!(!session_dir(&store, "was-resuming").exists());
+}
+
+#[tokio::test]
+async fn test_blockers() {
+    let Some(python) = python().await else { return };
+    let (_tmp, store) = store_dir();
+    let server = server(&store, &["--suspend-max-size", "100"]).await;
+    let client = server.create_client().await;
+    let id = start_test_kernel(&client, &python, &[("SUSPEND_TEST_ESTIMATE", "1000")]).await;
+    execute(&client, &id, "f = lambda: 1").await;
+
+    let mut req = suspend_req();
+    req.dry_run = Some(true);
+    req.unserializable = Some(UnserializableAction::Block);
+    let check = match client
+        .suspend_session(id.clone(), req.clone())
+        .await
+        .unwrap()
+    {
+        SuspendSessionResponse::DryRunResult(check) => check,
+        other => panic!("{:?}", other),
+    };
+    let kinds: Vec<&str> = check.blockers.iter().map(|b| b.kind.as_str()).collect();
+    assert!(kinds.contains(&"cache_full"), "{:?}", kinds);
+    assert!(kinds.contains(&"unserializable"), "{:?}", kinds);
+
+    req.dry_run = None;
+    match client.suspend_session(id.clone(), req).await.unwrap() {
+        SuspendSessionResponse::TheSessionCannotBeSuspended(check) => {
+            assert!(!check.blockers.is_empty())
+        }
+        other => panic!("{:?}", other),
+    }
+    assert_eq!(session(&client, &id).await.status, Status::Idle);
+}
+
+#[tokio::test]
+async fn test_suspend_disabled_without_store() {
+    let Some(python) = python().await else { return };
+    let server = TestServer::start().await;
+    let client = server.create_client().await;
+    let id = start_test_kernel(&client, &python, &[]).await;
+    assert_eq!(session(&client, &id).await.can_suspend, Some(false));
+    match client.suspend_session(id, suspend_req()).await.unwrap() {
+        SuspendSessionResponse::InvalidRequest(e) => assert_eq!(e.code, "suspend_disabled"),
+        other => panic!("{:?}", other),
+    }
+}
+
+#[tokio::test]
+async fn test_suspend_all_strict_and_best_effort() {
+    let Some(python) = python().await else { return };
+    let (_tmp, store) = store_dir();
+    let server = server(&store, &[]).await;
+    let client = server.create_client().await;
+    let able = start_test_kernel(&client, &python, &[]).await;
+    let plain = start(
+        &client,
+        create_test_session(format!("plain-{}", Uuid::new_v4()), &python),
+    )
+    .await;
+
+    let mut req = SuspendAll::new(SuspendAllMode::Strict, SuspendReason::Shutdown);
+    match client.suspend_all(req.clone()).await.unwrap() {
+        SuspendAllResponse::Refused(result) => {
+            assert_eq!(result.results.len(), 1);
+            assert_eq!(result.results[0].session_id, plain);
+            assert_eq!(
+                result.results[0].status,
+                SessionSuspendResultStatus::Blocked
+            );
+        }
+        other => panic!("strict: {:?}", other),
+    }
+    assert_eq!(session(&client, &able).await.status, Status::Idle);
+
+    req.mode = SuspendAllMode::BestEffort;
+    req.shutdown = Some(true);
+    match client.suspend_all(req).await.unwrap() {
+        SuspendAllResponse::Results(result) => {
+            for r in result.results {
+                let expected = if r.session_id == able {
+                    SessionSuspendResultStatus::Suspended
+                } else {
+                    SessionSuspendResultStatus::ShutDown
+                };
+                assert_eq!(r.status, expected, "{:?}", r);
+            }
+        }
+        other => panic!("best effort: {:?}", other),
+    }
+    assert_eq!(session(&client, &able).await.status, Status::Suspended);
+    wait_for(&client, &plain, "exited", |s| s.status == Status::Exited).await;
+}
+
+fn execute_msg(code: &str) -> WebsocketMessage {
+    WebsocketMessage::Jupyter(JupyterMessage {
+        header: JupyterMessageHeader {
+            msg_id: Uuid::new_v4().to_string(),
+            msg_type: "execute_request".to_string(),
+        },
+        parent_header: None,
+        channel: JupyterChannel::Shell,
+        content: json!({"code": code, "silent": false, "store_history": false,
+            "user_expressions": {}, "allow_stdin": false, "stop_on_error": true}),
+        metadata: json!({}),
+        buffers: vec![],
+    })
+}
+
+async fn ws_until(ws: &mut CommunicationChannel, needle: &str) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline {
+        if let Ok(Ok(Some(text))) =
+            tokio::time::timeout(Duration::from_millis(500), ws.receive_message()).await
+        {
+            if text.contains(needle) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[tokio::test]
+async fn test_executions_held_while_suspending() {
+    let Some(python) = python().await else { return };
+    let (_tmp, store) = store_dir();
+    let server = server(&store, &[]).await;
+    let client = server.create_client().await;
+    let id = start_test_kernel(&client, &python, &[("SUSPEND_TEST_SAVE_DELAY", "1")]).await;
+    execute(&client, &id, "a = 1\nb = 2").await;
+    let url = format!("ws://localhost:{}/sessions/{}/channels", server.port(), id);
+    let mut ws = CommunicationChannel::create_websocket(&url).await.unwrap();
+
+    match client
+        .suspend_session(id.clone(), suspend_req())
+        .await
+        .unwrap()
+    {
+        SuspendSessionResponse::SuspendStarted(_) => {}
+        other => panic!("suspend: {:?}", other),
+    }
+    ws.send_message(&execute_msg("print('should not run')"))
+        .await
+        .unwrap();
+    let s = session(&client, &id).await;
+    assert_eq!(s.status, Status::Suspending);
+
+    // REST executions are refused outright
+    match client
+        .execute_code(id.clone(), ExecuteRequest::new("1".to_string()))
+        .await
+        .unwrap()
+    {
+        ExecuteCodeResponse::InvalidRequest(e) => assert_eq!(e.code, "session_not_ready"),
+        other => panic!("{:?}", other),
+    }
+    assert!(
+        ws_until(&mut ws, "SessionSuspended").await,
+        "held execute not answered"
+    );
+    wait_for(&client, &id, "suspended", |s| s.status == Status::Suspended).await;
+}
+
+#[tokio::test]
+async fn test_control_status_does_not_release_queue() {
+    let Some(python) = python().await else { return };
+    let (_tmp, store) = store_dir();
+    let server = server(&store, &[]).await;
+    let client = server.create_client().await;
+    let id = start_test_kernel(&client, &python, &[]).await;
+    let url = format!("ws://localhost:{}/sessions/{}/channels", server.port(), id);
+    let mut ws = CommunicationChannel::create_websocket(&url).await.unwrap();
+
+    ws.send_message(&execute_msg("import time; time.sleep(3)"))
+        .await
+        .unwrap();
+    ws.send_message(&execute_msg("print('second')"))
+        .await
+        .unwrap();
+    wait_for(&client, &id, "busy", |s| s.status == Status::Busy).await;
+
+    // A control request's busy/idle must not touch the session or its queue
+    let mut req = suspend_req();
+    req.dry_run = Some(true);
+    match client.suspend_session(id.clone(), req).await.unwrap() {
+        SuspendSessionResponse::DryRunResult(check) => assert_eq!(check.blockers[0].kind, "busy"),
+        other => panic!("{:?}", other),
+    }
+    let mut ws_req = execute_msg("");
+    if let WebsocketMessage::Jupyter(msg) = &mut ws_req {
+        msg.channel = JupyterChannel::Control;
+        msg.header.msg_type = "suspend_request".to_string();
+        msg.content = json!({ "version": 1, "action": "check" });
+    }
+    ws.send_message(&ws_req).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    let s = session(&client, &id).await;
+    assert_eq!(s.status, Status::Busy);
+    assert_eq!(s.execution_queue.length, 1);
+}
+
+#[tokio::test]
+async fn test_safe_point_timeout() {
+    let Some(python) = python().await else { return };
+    let (_tmp, store) = store_dir();
+    let server = server(&store, &[]).await;
+    let client = server.create_client().await;
+    let id = start_test_kernel(&client, &python, &[("SUSPEND_TEST_HANG", "1")]).await;
+    match client
+        .suspend_session(id.clone(), suspend_req())
+        .await
+        .unwrap()
+    {
+        SuspendSessionResponse::SuspendStarted(_) => {}
+        other => panic!("suspend: {:?}", other),
+    }
+    wait_for(&client, &id, "idle", |s| s.status == Status::Idle).await;
+    assert!(!session_dir(&store, &id).exists());
+}
+
+#[tokio::test]
+async fn test_kernels_ignore_sigterm() {
+    let Some(python) = python().await else { return };
+    let (_tmp, store) = store_dir();
+    let server = server(&store, &[]).await;
+    let client = server.create_client().await;
+    let id = start_test_kernel(&client, &python, &[]).await;
+    let pid = session(&client, &id).await.process_id.unwrap();
+    // SAFETY: plain kill(2) on a pid we own.
+    #[allow(unsafe_code)]
+    unsafe {
+        libc::kill(pid, libc::SIGTERM);
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let s = session(&client, &id).await;
+    assert_eq!(s.status, Status::Idle);
+    assert_eq!(execute(&client, &id, "print(1)").await.trim(), "1");
+}
+
+#[tokio::test]
+async fn test_second_server_cannot_take_a_resuming_session() {
+    let Some(python) = python().await else { return };
+    let (_tmp, store) = store_dir();
+    let first = server(&store, &[]).await;
+    let client = first.create_client().await;
+    let id = start_test_kernel(&client, &python, &[]).await;
+    execute(&client, &id, "a = 1").await;
+    suspend(&client, &id).await;
+    resume(&client, &id, None).await;
+    assert!(session_dir(&store, &id).join("lock").exists());
+
+    let second = server(&store, &[]).await;
+    let other = second.create_client().await;
+    match other.resume_session(id.clone(), None).await.unwrap() {
+        ResumeSessionResponse::InvalidRequest(e) => assert_eq!(e.code, "invalid_state"),
+        other => panic!("resume from a second server: {:?}", other),
+    }
+    let listed = match other.list_sessions().await.unwrap() {
+        ListSessionsResponse::ListOfActiveSessions(list) => list.sessions,
+    };
+    // Listed with its recorded state, but nothing can be done to it here
+    let s = listed.iter().find(|s| s.session_id == id).expect("listed");
+    assert_eq!(s.status, Status::Suspended);
+    assert_eq!(
+        s.suspend.as_ref().unwrap().state,
+        Some(models::SuspendInfoState::Resuming)
+    );
+    assert_eq!(s.can_suspend, Some(false));
+    assert_eq!(
+        session(&other, &id).await.suspend.unwrap().state,
+        Some(models::SuspendInfoState::Resuming)
+    );
+    match other.delete_session(id.clone()).await.unwrap() {
+        kallichore_api::DeleteSessionResponse::FailedToDeleteSession(e) => {
+            assert_eq!(e.code, "invalid_state")
+        }
+        other => panic!("delete from a second server: {:?}", other),
+    }
+    match other
+        .suspend_session(id.clone(), suspend_req())
+        .await
+        .unwrap()
+    {
+        SuspendSessionResponse::InvalidRequest(e) => assert_eq!(e.code, "invalid_state"),
+        other => panic!("suspend from a second server: {:?}", other),
+    }
+    assert!(session_dir(&store, &id).join("lock").exists());
+    assert_eq!(execute(&client, &id, "print(a)").await.trim(), "1");
+}
+
+#[tokio::test]
+async fn test_suspend_while_restoring() {
+    let Some(python) = python().await else { return };
+    let (_tmp, store) = store_dir();
+    let server = server(&store, &[]).await;
+    let client = server.create_client().await;
+    let id = start_test_kernel(&client, &python, &[]).await;
+    execute(&client, &id, "a = 1\nb = 2").await;
+    suspend(&client, &id).await;
+    resume(&client, &id, None).await;
+
+    // `a` loads; `b` is still pending when the session is suspended again
+    execute(&client, &id, "a += 10").await;
+    suspend(&client, &id).await;
+    let record: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(session_dir(&store, &id).join("session.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(record["kernel_dir"], "kernel-2");
+    assert!(!session_dir(&store, &id).join("kernel-1").exists());
+
+    let mut req = ResumeSession::new();
+    req.background = Some(true);
+    resume(&client, &id, Some(req)).await;
+    wait_for(&client, &id, "restore complete", |s| s.restore.is_none()).await;
+    assert_eq!(execute(&client, &id, "print(a + b)").await.trim(), "13");
+}

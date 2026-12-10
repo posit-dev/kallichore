@@ -315,3 +315,21 @@ Tests automatically:
 - Create isolated temporary directories
 - Handle platform-specific transport mechanisms
 - Clean up resources after completion
+
+## Suspend
+
+With `--suspend-dir <path>`, sessions whose kernels advertise `"suspend"` in
+`supported_features` can be suspended to disk and resumed later, possibly by another
+server sharing the directory. Without it every suspend endpoint returns `suspend_disabled`.
+
+- The kernel protocol is `doc/suspend-protocol.md`; the on-disk store is `doc/suspend-store.md`.
+- Code is in `crates/kcserver/src/suspend/`: `store.rs` (records, locks, quota, crash
+  recovery), `session.rs` (suspending one session), `restore.rs` (resume and restore),
+  `policy.rs` (suspend-all, strict and best effort). Control requests and their IOPub
+  replies go through `kernel_session/control.rs`.
+- IOPub `status` parented to a control request never changes session status, and while a
+  session is `suspending` websocket executions are held and answered with
+  `SessionSuspended` if the suspend succeeds.
+- Kernels are started with SIGTERM ignored when suspend is enabled, so a signal sent to
+  every process (as Kubernetes does) reaches only the supervisor.
+- Tests: `tests/suspend_test.rs`, against `tests/suspend_test_kernel.py`.

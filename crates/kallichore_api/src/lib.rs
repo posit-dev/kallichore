@@ -43,6 +43,17 @@ pub enum GetServerConfigurationResponse {
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[must_use]
+pub enum GetSuspendStoreResponse {
+    /// The suspend store
+    TheSuspendStore(models::SuspendStore),
+    /// Suspend is not enabled
+    SuspendIsNotEnabled(models::Error),
+    /// Unauthorized
+    Unauthorized,
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub enum ListSessionsResponse {
     /// List of active sessions
     ListOfActiveSessions(models::SessionList),
@@ -86,6 +97,8 @@ pub enum SetServerConfigurationResponse {
     ConfigurationUpdated(serde_json::Value),
     /// Error
     Error(models::Error),
+    /// Unauthorized
+    Unauthorized,
 }
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
@@ -101,11 +114,37 @@ pub enum ShutdownServerResponse {
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 #[must_use]
+pub enum SuspendAllResponse {
+    /// Results
+    Results(models::SuspendAllResult),
+    /// Refused (strict mode)
+    Refused(models::SuspendAllResult),
+    /// Invalid request
+    InvalidRequest(models::Error),
+    /// Unauthorized
+    Unauthorized,
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[must_use]
 pub enum AdoptSessionResponse {
     /// Adopted
     Adopted(serde_json::Value),
     /// Adoption failed
     AdoptionFailed(models::Error),
+    /// Session not found
+    SessionNotFound,
+    /// Unauthorized
+    Unauthorized,
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[must_use]
+pub enum CancelSuspendResponse {
+    /// Cancel requested
+    CancelRequested(serde_json::Value),
+    /// Invalid request
+    InvalidRequest(models::Error),
     /// Session not found
     SessionNotFound,
     /// Unauthorized
@@ -201,6 +240,19 @@ pub enum GetSessionHistoryResponse {
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 #[must_use]
+pub enum GetSuspendedVariablesResponse {
+    /// Saved variables
+    SavedVariables(serde_json::Value),
+    /// Invalid request
+    InvalidRequest(models::Error),
+    /// Session not found
+    SessionNotFound,
+    /// Unauthorized
+    Unauthorized,
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[must_use]
 pub enum InterruptSessionResponse {
     /// Interrupted
     Interrupted(serde_json::Value),
@@ -253,11 +305,56 @@ pub enum RestartSessionResponse {
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 #[must_use]
+pub enum RestoreSessionResponse {
+    /// Done
+    Done(serde_json::Value),
+    /// Invalid request
+    InvalidRequest(models::Error),
+    /// Session not found
+    SessionNotFound,
+    /// Unauthorized
+    Unauthorized,
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[must_use]
+pub enum ResumeSessionResponse {
+    /// Resumed
+    Resumed(models::ResumeResult),
+    /// Resume failed
+    ResumeFailed(models::StartupError),
+    /// Invalid request
+    InvalidRequest(models::Error),
+    /// Session not found
+    SessionNotFound,
+    /// Unauthorized
+    Unauthorized,
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[must_use]
 pub enum StartSessionResponse {
     /// Started
     Started(serde_json::Value),
     /// Start failed
     StartFailed(models::StartupError),
+    /// Session not found
+    SessionNotFound,
+    /// Unauthorized
+    Unauthorized,
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[must_use]
+pub enum SuspendSessionResponse {
+    /// Dry run result
+    DryRunResult(models::SuspendCheck),
+    /// Suspend started
+    SuspendStarted(serde_json::Value),
+    /// The session cannot be suspended
+    TheSessionCannotBeSuspended(models::SuspendCheck),
+    /// Invalid request
+    InvalidRequest(models::Error),
     /// Session not found
     SessionNotFound,
     /// Unauthorized
@@ -280,6 +377,9 @@ pub trait Api<C: Send + Sync> {
         &self,
         context: &C,
     ) -> Result<GetServerConfigurationResponse, ApiError>;
+
+    /// Get the state of the suspend store
+    async fn get_suspend_store(&self, context: &C) -> Result<GetSuspendStoreResponse, ApiError>;
 
     /// List active sessions
     async fn list_sessions(&self, context: &C) -> Result<ListSessionsResponse, ApiError>;
@@ -311,6 +411,13 @@ pub trait Api<C: Send + Sync> {
     /// Shut down all sessions and the server itself
     async fn shutdown_server(&self, context: &C) -> Result<ShutdownServerResponse, ApiError>;
 
+    /// Suspend several sessions
+    async fn suspend_all(
+        &self,
+        suspend_all: models::SuspendAll,
+        context: &C,
+    ) -> Result<SuspendAllResponse, ApiError>;
+
     /// Adopt an existing session
     async fn adopt_session(
         &self,
@@ -318,6 +425,13 @@ pub trait Api<C: Send + Sync> {
         connection_info: models::ConnectionInfo,
         context: &C,
     ) -> Result<AdoptSessionResponse, ApiError>;
+
+    /// Cancel a suspend in progress
+    async fn cancel_suspend(
+        &self,
+        session_id: String,
+        context: &C,
+    ) -> Result<CancelSuspendResponse, ApiError>;
 
     /// Upgrade to a WebSocket or domain socket for channel communication
     async fn channels_upgrade(
@@ -369,6 +483,13 @@ pub trait Api<C: Send + Sync> {
         context: &C,
     ) -> Result<GetSessionHistoryResponse, ApiError>;
 
+    /// Get the variables a suspended session saved
+    async fn get_suspended_variables(
+        &self,
+        session_id: String,
+        context: &C,
+    ) -> Result<GetSuspendedVariablesResponse, ApiError>;
+
     /// Interrupt session
     async fn interrupt_session(
         &self,
@@ -398,12 +519,36 @@ pub trait Api<C: Send + Sync> {
         context: &C,
     ) -> Result<RestartSessionResponse, ApiError>;
 
+    /// Control the restore of a resumed session
+    async fn restore_session(
+        &self,
+        session_id: String,
+        restore_action: models::RestoreAction,
+        context: &C,
+    ) -> Result<RestoreSessionResponse, ApiError>;
+
+    /// Resume a suspended session
+    async fn resume_session(
+        &self,
+        session_id: String,
+        resume_session: Option<models::ResumeSession>,
+        context: &C,
+    ) -> Result<ResumeSessionResponse, ApiError>;
+
     /// Start a session
     async fn start_session(
         &self,
         session_id: String,
         context: &C,
     ) -> Result<StartSessionResponse, ApiError>;
+
+    /// Suspend a session
+    async fn suspend_session(
+        &self,
+        session_id: String,
+        suspend_session: models::SuspendSession,
+        context: &C,
+    ) -> Result<SuspendSessionResponse, ApiError>;
 }
 
 /// API where `Context` isn't passed on every API call
@@ -420,6 +565,9 @@ pub trait ApiNoContext<C: Send + Sync> {
 
     /// Get the server configuration
     async fn get_server_configuration(&self) -> Result<GetServerConfigurationResponse, ApiError>;
+
+    /// Get the state of the suspend store
+    async fn get_suspend_store(&self) -> Result<GetSuspendStoreResponse, ApiError>;
 
     /// List active sessions
     async fn list_sessions(&self) -> Result<ListSessionsResponse, ApiError>;
@@ -448,12 +596,21 @@ pub trait ApiNoContext<C: Send + Sync> {
     /// Shut down all sessions and the server itself
     async fn shutdown_server(&self) -> Result<ShutdownServerResponse, ApiError>;
 
+    /// Suspend several sessions
+    async fn suspend_all(
+        &self,
+        suspend_all: models::SuspendAll,
+    ) -> Result<SuspendAllResponse, ApiError>;
+
     /// Adopt an existing session
     async fn adopt_session(
         &self,
         session_id: String,
         connection_info: models::ConnectionInfo,
     ) -> Result<AdoptSessionResponse, ApiError>;
+
+    /// Cancel a suspend in progress
+    async fn cancel_suspend(&self, session_id: String) -> Result<CancelSuspendResponse, ApiError>;
 
     /// Upgrade to a WebSocket or domain socket for channel communication
     async fn channels_upgrade(
@@ -490,6 +647,12 @@ pub trait ApiNoContext<C: Send + Sync> {
         session_id: String,
     ) -> Result<GetSessionHistoryResponse, ApiError>;
 
+    /// Get the variables a suspended session saved
+    async fn get_suspended_variables(
+        &self,
+        session_id: String,
+    ) -> Result<GetSuspendedVariablesResponse, ApiError>;
+
     /// Interrupt session
     async fn interrupt_session(
         &self,
@@ -512,8 +675,29 @@ pub trait ApiNoContext<C: Send + Sync> {
         restart_session: Option<models::RestartSession>,
     ) -> Result<RestartSessionResponse, ApiError>;
 
+    /// Control the restore of a resumed session
+    async fn restore_session(
+        &self,
+        session_id: String,
+        restore_action: models::RestoreAction,
+    ) -> Result<RestoreSessionResponse, ApiError>;
+
+    /// Resume a suspended session
+    async fn resume_session(
+        &self,
+        session_id: String,
+        resume_session: Option<models::ResumeSession>,
+    ) -> Result<ResumeSessionResponse, ApiError>;
+
     /// Start a session
     async fn start_session(&self, session_id: String) -> Result<StartSessionResponse, ApiError>;
+
+    /// Suspend a session
+    async fn suspend_session(
+        &self,
+        session_id: String,
+        suspend_session: models::SuspendSession,
+    ) -> Result<SuspendSessionResponse, ApiError>;
 }
 
 /// Trait to extend an API to make it easy to bind it to a context.
@@ -552,6 +736,12 @@ impl<T: Api<C> + Send + Sync, C: Clone + Send + Sync> ApiNoContext<C> for Contex
     async fn get_server_configuration(&self) -> Result<GetServerConfigurationResponse, ApiError> {
         let context = self.context().clone();
         self.api().get_server_configuration(&context).await
+    }
+
+    /// Get the state of the suspend store
+    async fn get_suspend_store(&self) -> Result<GetSuspendStoreResponse, ApiError> {
+        let context = self.context().clone();
+        self.api().get_suspend_store(&context).await
     }
 
     /// List active sessions
@@ -603,6 +793,15 @@ impl<T: Api<C> + Send + Sync, C: Clone + Send + Sync> ApiNoContext<C> for Contex
         self.api().shutdown_server(&context).await
     }
 
+    /// Suspend several sessions
+    async fn suspend_all(
+        &self,
+        suspend_all: models::SuspendAll,
+    ) -> Result<SuspendAllResponse, ApiError> {
+        let context = self.context().clone();
+        self.api().suspend_all(suspend_all, &context).await
+    }
+
     /// Adopt an existing session
     async fn adopt_session(
         &self,
@@ -613,6 +812,12 @@ impl<T: Api<C> + Send + Sync, C: Clone + Send + Sync> ApiNoContext<C> for Contex
         self.api()
             .adopt_session(session_id, connection_info, &context)
             .await
+    }
+
+    /// Cancel a suspend in progress
+    async fn cancel_suspend(&self, session_id: String) -> Result<CancelSuspendResponse, ApiError> {
+        let context = self.context().clone();
+        self.api().cancel_suspend(session_id, &context).await
     }
 
     /// Upgrade to a WebSocket or domain socket for channel communication
@@ -677,6 +882,17 @@ impl<T: Api<C> + Send + Sync, C: Clone + Send + Sync> ApiNoContext<C> for Contex
         self.api().get_session_history(session_id, &context).await
     }
 
+    /// Get the variables a suspended session saved
+    async fn get_suspended_variables(
+        &self,
+        session_id: String,
+    ) -> Result<GetSuspendedVariablesResponse, ApiError> {
+        let context = self.context().clone();
+        self.api()
+            .get_suspended_variables(session_id, &context)
+            .await
+    }
+
     /// Interrupt session
     async fn interrupt_session(
         &self,
@@ -715,10 +931,46 @@ impl<T: Api<C> + Send + Sync, C: Clone + Send + Sync> ApiNoContext<C> for Contex
             .await
     }
 
+    /// Control the restore of a resumed session
+    async fn restore_session(
+        &self,
+        session_id: String,
+        restore_action: models::RestoreAction,
+    ) -> Result<RestoreSessionResponse, ApiError> {
+        let context = self.context().clone();
+        self.api()
+            .restore_session(session_id, restore_action, &context)
+            .await
+    }
+
+    /// Resume a suspended session
+    async fn resume_session(
+        &self,
+        session_id: String,
+        resume_session: Option<models::ResumeSession>,
+    ) -> Result<ResumeSessionResponse, ApiError> {
+        let context = self.context().clone();
+        self.api()
+            .resume_session(session_id, resume_session, &context)
+            .await
+    }
+
     /// Start a session
     async fn start_session(&self, session_id: String) -> Result<StartSessionResponse, ApiError> {
         let context = self.context().clone();
         self.api().start_session(session_id, &context).await
+    }
+
+    /// Suspend a session
+    async fn suspend_session(
+        &self,
+        session_id: String,
+        suspend_session: models::SuspendSession,
+    ) -> Result<SuspendSessionResponse, ApiError> {
+        let context = self.context().clone();
+        self.api()
+            .suspend_session(session_id, suspend_session, &context)
+            .await
     }
 }
 

@@ -793,8 +793,14 @@
                 }
               }
             }
+          },
+          "401": {
+            "$ref": "#/components/responses/UnauthorizedError"
           }
-        }
+        },
+        "security": [
+          "bearerAuth"
+        ]
       }
     },
     "/mcp/workspaces": {
@@ -922,6 +928,398 @@
             "content": {
               "application/json": {}
             }
+          }
+        }
+      }
+    },
+    "/sessions/{session_id}/suspend": {
+      "post": {
+        "operationId": "suspend-session",
+        "summary": "Suspend a session",
+        "security": [
+          "bearerAuth"
+        ],
+        "parameters": [
+          {
+            "name": "session_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Dry run result",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/suspendCheck"
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "Suspend started",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "409": {
+            "description": "The session cannot be suspended",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/suspendCheck"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Session not found",
+            "content": {
+              "application/json": {}
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/UnauthorizedError"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/suspendSession"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/sessions/{session_id}/suspend/cancel": {
+      "post": {
+        "operationId": "cancel-suspend",
+        "summary": "Cancel a suspend in progress",
+        "security": [
+          "bearerAuth"
+        ],
+        "parameters": [
+          {
+            "name": "session_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Cancel requested",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Session not found",
+            "content": {
+              "application/json": {}
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/UnauthorizedError"
+          }
+        }
+      }
+    },
+    "/sessions/{session_id}/resume": {
+      "post": {
+        "operationId": "resume-session",
+        "summary": "Resume a suspended session",
+        "security": [
+          "bearerAuth"
+        ],
+        "parameters": [
+          {
+            "name": "session_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Resumed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/resumeResult"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Resume failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/startupError"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Session not found",
+            "content": {
+              "application/json": {}
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/UnauthorizedError"
+          }
+        },
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/resumeSession"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/sessions/{session_id}/restore": {
+      "post": {
+        "operationId": "restore-session",
+        "summary": "Control the restore of a resumed session",
+        "security": [
+          "bearerAuth"
+        ],
+        "parameters": [
+          {
+            "name": "session_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Done",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Session not found",
+            "content": {
+              "application/json": {}
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/UnauthorizedError"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/restoreAction"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/sessions/{session_id}/suspended_variables": {
+      "get": {
+        "operationId": "get-suspended-variables",
+        "summary": "Get the variables a suspended session saved",
+        "security": [
+          "bearerAuth"
+        ],
+        "parameters": [
+          {
+            "name": "session_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Saved variables",
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Session not found",
+            "content": {
+              "application/json": {}
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/UnauthorizedError"
+          }
+        }
+      }
+    },
+    "/suspend": {
+      "post": {
+        "operationId": "suspend-all",
+        "summary": "Suspend several sessions",
+        "security": [
+          "bearerAuth"
+        ],
+        "parameters": [],
+        "responses": {
+          "200": {
+            "description": "Results",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/suspendAllResult"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Refused (strict mode)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/suspendAllResult"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/error"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/UnauthorizedError"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/suspendAll"
+              }
+            }
+          }
+        }
+      }
+    },
+    "/suspend_store": {
+      "get": {
+        "operationId": "get-suspend-store",
+        "summary": "Get the state of the suspend store",
+        "security": [
+          "bearerAuth"
+        ],
+        "parameters": [],
+        "responses": {
+          "200": {
+            "description": "The suspend store",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/suspendStore"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Suspend is not enabled",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/error"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/UnauthorizedError"
           }
         }
       }
@@ -1085,7 +1483,9 @@
           "idle",
           "busy",
           "offline",
-          "exited"
+          "exited",
+          "suspending",
+          "suspended"
         ]
       },
       "interrupt_mode": {
@@ -1176,6 +1576,14 @@
           "workspace_id": {
             "type": "string",
             "description": "The MCP workspace creating the session, if the client has registered one. The session belongs to that workspace: agents reach it through that workspace's MCP endpoint and no other."
+          },
+          "client_metadata": {
+            "type": "object",
+            "description": "Opaque data the client needs to rebuild the session after a suspend. Stored and returned verbatim."
+          },
+          "workspace_key": {
+            "type": "string",
+            "description": "The client's key for the workspace the session belongs to, recorded with the session when it is suspended. Not the MCP workspace ID."
           }
         },
         "required": [
@@ -1466,6 +1874,28 @@
             "items": {
               "$ref": "#/components/schemas/executionHistoryEntry"
             }
+          },
+          "can_suspend": {
+            "type": "boolean",
+            "description": "Whether the session supports suspend"
+          },
+          "workspace_key": {
+            "type": "string",
+            "description": "The client's key for the workspace the session belongs to"
+          },
+          "instance_id": {
+            "type": "string",
+            "description": "The server instance that suspended the session"
+          },
+          "client_metadata": {
+            "type": "object",
+            "description": "Opaque data supplied by the client"
+          },
+          "suspend": {
+            "$ref": "#/components/schemas/suspendInfo"
+          },
+          "restore": {
+            "$ref": "#/components/schemas/restoreProgress"
           }
         },
         "required": [
@@ -1839,6 +2269,394 @@
           "output",
           "timestamp",
           "truncated"
+        ]
+      },
+      "suspendReason": {
+        "type": "string",
+        "description": "Why a session is being suspended",
+        "enum": [
+          "user",
+          "idle",
+          "shutdown",
+          "host"
+        ]
+      },
+      "unserializableAction": {
+        "type": "string",
+        "description": "What to do with objects that cannot be saved",
+        "enum": [
+          "skip",
+          "block"
+        ]
+      },
+      "blocker": {
+        "type": "object",
+        "description": "Something that prevents a session from being suspended",
+        "properties": {
+          "kind": {
+            "type": "string",
+            "description": "unsupported, busy, prompt, child_processes, unserializable, cache_full, disk_full or other"
+          },
+          "message": {
+            "type": "string",
+            "description": "A description of the blocker, readable by an end user"
+          },
+          "objects": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The names of the objects involved, if any"
+          }
+        },
+        "required": [
+          "kind",
+          "message"
+        ]
+      },
+      "skippedObject": {
+        "type": "object",
+        "description": "An object that was not saved",
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "type": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ]
+      },
+      "suspendInfo": {
+        "type": "object",
+        "description": "Information about a suspended or suspending session",
+        "properties": {
+          "reason": {
+            "$ref": "#/components/schemas/suspendReason"
+          },
+          "suspended_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "last_used": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "disk_bytes": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "memory_bytes_at_suspend": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "object_count": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "skipped": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/skippedObject"
+            }
+          },
+          "resume_attempts": {
+            "type": "integer"
+          },
+          "last_error": {
+            "type": "string"
+          },
+          "progress": {
+            "type": "object",
+            "description": "The kernel's last suspend_progress message, while suspending"
+          },
+          "state": {
+            "type": "string",
+            "enum": [
+              "suspending",
+              "suspended",
+              "resuming"
+            ],
+            "description": "The state recorded in the suspend store. A session another supervisor is suspending or resuming is listed with its recorded state and cannot be resumed or changed from here."
+          }
+        },
+        "required": [
+          "reason"
+        ]
+      },
+      "restoreProgress": {
+        "type": "object",
+        "description": "Progress of a restore after a resume",
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "preparing",
+              "loading",
+              "paused",
+              "complete",
+              "failed"
+            ]
+          },
+          "pause_reason": {
+            "type": "string",
+            "enum": [
+              "user",
+              "low_memory",
+              "interrupted"
+            ]
+          },
+          "total_bytes": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "loaded_bytes": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "total_objects": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "loaded_objects": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "failed_objects": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "current": {
+            "type": "object",
+            "description": "The object being loaded: name and bytes"
+          }
+        },
+        "required": [
+          "state",
+          "total_bytes",
+          "loaded_bytes",
+          "total_objects",
+          "loaded_objects",
+          "failed_objects"
+        ]
+      },
+      "suspendSession": {
+        "type": "object",
+        "description": "A request to suspend a session",
+        "properties": {
+          "reason": {
+            "$ref": "#/components/schemas/suspendReason"
+          },
+          "dry_run": {
+            "type": "boolean",
+            "description": "Only check for blockers and estimate the size"
+          },
+          "allow_child_processes": {
+            "type": "boolean",
+            "description": "Suspend even if the kernel has child processes"
+          },
+          "unserializable": {
+            "$ref": "#/components/schemas/unserializableAction"
+          }
+        },
+        "required": [
+          "reason"
+        ]
+      },
+      "suspendCheck": {
+        "type": "object",
+        "description": "Whether a session can be suspended",
+        "properties": {
+          "blockers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/blocker"
+            }
+          },
+          "estimate_bytes": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "object_count": {
+            "type": "integer",
+            "format": "int64"
+          }
+        },
+        "required": [
+          "blockers"
+        ]
+      },
+      "resumeSession": {
+        "type": "object",
+        "description": "A request to resume a suspended session",
+        "properties": {
+          "launch": {
+            "$ref": "#/components/schemas/newSession"
+          },
+          "background": {
+            "type": "boolean",
+            "description": "Start loading every object in the background once the session is ready"
+          },
+          "client_metadata": {
+            "type": "object",
+            "description": "Replaces the stored client metadata"
+          }
+        }
+      },
+      "resumeResult": {
+        "type": "object",
+        "description": "The result of resuming a session",
+        "properties": {
+          "kernel_info": {
+            "type": "object"
+          },
+          "restore": {
+            "$ref": "#/components/schemas/restoreProgress"
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "kernel_info",
+          "restore"
+        ]
+      },
+      "restoreAction": {
+        "type": "object",
+        "description": "A request to control the restore of a resumed session",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": [
+              "load",
+              "pause",
+              "discard"
+            ]
+          },
+          "names": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": [
+          "action"
+        ]
+      },
+      "suspendAll": {
+        "type": "object",
+        "description": "A request to suspend several sessions",
+        "properties": {
+          "session_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The sessions to suspend; all running sessions if omitted"
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "strict",
+              "best_effort"
+            ]
+          },
+          "reason": {
+            "$ref": "#/components/schemas/suspendReason"
+          },
+          "shutdown": {
+            "type": "boolean",
+            "description": "In best_effort mode, shut down sessions that cannot be suspended"
+          }
+        },
+        "required": [
+          "mode",
+          "reason"
+        ]
+      },
+      "sessionSuspendResult": {
+        "type": "object",
+        "properties": {
+          "session_id": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "suspended",
+              "failed",
+              "blocked",
+              "shut_down"
+            ]
+          },
+          "blockers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/blocker"
+            }
+          },
+          "error": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id",
+          "status"
+        ]
+      },
+      "suspendAllResult": {
+        "type": "object",
+        "properties": {
+          "results": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/sessionSuspendResult"
+            }
+          }
+        },
+        "required": [
+          "results"
+        ]
+      },
+      "suspendStore": {
+        "type": "object",
+        "description": "The suspend store",
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "used_bytes": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "max_bytes": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "free_disk_bytes": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "session_count": {
+            "type": "integer"
+          }
+        },
+        "required": [
+          "path",
+          "used_bytes",
+          "max_bytes",
+          "free_disk_bytes",
+          "session_count"
         ]
       }
     },

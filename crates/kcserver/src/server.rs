@@ -68,6 +68,7 @@ use crate::error::KSError;
 use crate::kernel_session::{self, ExecuteError, ExecuteOptions, KernelSession};
 use crate::registration_file::RegistrationFile;
 use crate::registration_socket::HandshakeResult;
+use crate::suspend::{self, restore::ResumeError, store::RecordState, SuspendError};
 use crate::websocket_service::WebsocketInterceptorMakeService;
 use crate::working_dir;
 use crate::zmq_ws_proxy::{self, ZmqWsProxy};
@@ -77,6 +78,11 @@ use kallichore_api::{
     GetSessionHistoryResponse, GetSessionResponse, InterruptSessionResponse, KillSessionResponse,
     McpWorkspaceChannelResponse, NewSessionResponse, RegisterMcpWorkspaceResponse,
     RestartSessionResponse, ShutdownServerResponse, StartSessionResponse,
+};
+use kallichore_api::{
+    CancelSuspendResponse, GetSuspendStoreResponse, GetSuspendedVariablesResponse,
+    RestoreSessionResponse, ResumeSessionResponse, SetServerConfigurationResponse,
+    SuspendAllResponse, SuspendSessionResponse,
 };
 use kcshared::{
     handshake_protocol::{HandshakeStatus, HandshakeVersion},
@@ -1019,7 +1025,10 @@ impl<C> Server<C> {
         // Check to see if all sessions are idle and disconnected.
         for session in sessions.iter() {
             let state = session.state.read().await;
-            if state.status == models::Status::Busy {
+            if matches!(
+                state.status,
+                models::Status::Busy | models::Status::Suspending
+            ) {
                 log::debug!(
                     "Session {} is in busy state; server is not idle",
                     session.connection.session_id
@@ -1035,9 +1044,10 @@ impl<C> Server<C> {
             }
 
             // This session may need to be shut down
-            if state.status != models::Status::Exited
-                && state.status != models::Status::Uninitialized
-            {
+            if !matches!(
+                state.status,
+                models::Status::Exited | models::Status::Uninitialized | models::Status::Suspended
+            ) {
                 running_sessions.push(session.clone());
             }
         }
@@ -1063,7 +1073,10 @@ impl<C> Server<C> {
         let mut running_sessions = Vec::new();
         for session in sessions.iter() {
             let status = session.state.read().await.status;
-            if status != models::Status::Exited && status != models::Status::Uninitialized {
+            if !matches!(
+                status,
+                models::Status::Exited | models::Status::Uninitialized | models::Status::Suspended
+            ) {
                 running_sessions.push(session.clone());
             }
         }
@@ -1157,6 +1170,35 @@ impl<C> Server<C> {
         Some(kernel_session.clone())
     }
 
+    /// A suspended session this server has no entry for, from the store.
+    fn stored_session(session_id: &str) -> Option<models::ActiveSession> {
+        let record = suspend::store()?.load(session_id).ok()?;
+        Some(suspend::restore::active_session(&record))
+    }
+
+    /// Delete a suspended session's snapshot.
+    fn delete_snapshot(session_id: &str) -> Result<(), SuspendError> {
+        let store = suspend::store().ok_or(SuspendError::Disabled)?;
+        let record = store.load(session_id)?;
+        if record.state != RecordState::Suspended {
+            return Err(SuspendError::InvalidState(format!(
+                "The session is {:?}",
+                record.state
+            )));
+        }
+        store.acquire(session_id)?;
+        store.delete(session_id)?;
+        Ok(())
+    }
+
+    fn suspended_error(message: &str) -> models::StartupError {
+        models::StartupError {
+            exit_code: None,
+            output: None,
+            error: SuspendError::InvalidState(message.to_string()).to_model(),
+        }
+    }
+
     /// Validate the bearer token in the context.
     ///
     /// # Arguments
@@ -1221,7 +1263,10 @@ where
         let session = match self.find_session(session_id.clone()) {
             Some(kernel_session) => kernel_session,
             None => {
-                return Ok(GetSessionResponse::SessionNotFound);
+                return Ok(match Self::stored_session(&session_id) {
+                    Some(session) => GetSessionResponse::SessionDetails(session),
+                    None => GetSessionResponse::SessionNotFound,
+                });
             }
         };
         return Ok(GetSessionResponse::SessionDetails(
@@ -1267,6 +1312,17 @@ where
         let mut result: Vec<models::ActiveSession> = Vec::new();
         for s in sessions.iter() {
             result.push(s.as_active_session().await);
+        }
+        // Suspended sessions this server has no entry for
+        if let Some(store) = suspend::store() {
+            for record in store.list() {
+                if !sessions
+                    .iter()
+                    .any(|s| s.connection.session_id == record.session_id)
+                {
+                    result.push(suspend::restore::active_session(&record));
+                }
+            }
         }
         let session_list = models::SessionList {
             total: result.len() as i32,
@@ -1347,6 +1403,11 @@ where
                     return Ok(NewSessionResponse::InvalidRequest(error.to_json(None)));
                 }
             }
+            if Self::stored_session(&session.session_id).is_some() {
+                let error = KSError::SessionExists(session.session_id.clone());
+                error.log();
+                return Ok(NewSessionResponse::InvalidRequest(error.to_json(None)));
+            }
         }
 
         let new_session_id = session.session_id.clone();
@@ -1389,6 +1450,8 @@ where
             protocol_version: session.protocol_version.clone(),
             notebook_uri: session.notebook_uri.clone(),
             workspace_id: session.workspace_id.clone(),
+            client_metadata: session.client_metadata.clone(),
+            workspace_key: session.workspace_key.clone(),
         };
 
         let sessions = self.kernel_sessions.clone();
@@ -1485,19 +1548,27 @@ where
         }
 
         // Find the session with the given ID
-        let kernel_session = match self.find_session(session_id.clone()) {
-            Some(kernel_session) => kernel_session,
-            None => {
-                return Ok(DeleteSessionResponse::SessionNotFound);
-            }
+        let kernel_session = self.find_session(session_id.clone());
+        let status = match &kernel_session {
+            Some(s) => s.state.read().await.status,
+            None if Self::stored_session(&session_id).is_some() => models::Status::Suspended,
+            None => return Ok(DeleteSessionResponse::SessionNotFound),
         };
 
+        // A suspended session's snapshot goes with it
+        if status == models::Status::Suspended {
+            if let Err(e) = Self::delete_snapshot(&session_id) {
+                return Ok(DeleteSessionResponse::FailedToDeleteSession(e.to_model()));
+            }
+            if kernel_session.is_none() {
+                return Ok(DeleteSessionResponse::SessionDeleted(
+                    serde_json::Value::Null,
+                ));
+            }
+        }
+
         // Ensure the session is not running
-        let status = {
-            let state = kernel_session.state.read().await;
-            state.status.clone()
-        };
-        if status != models::Status::Exited {
+        if !matches!(status, models::Status::Exited | models::Status::Suspended) {
             let error = KSError::SessionRunning(session_id.clone());
             error.log();
             return Ok(DeleteSessionResponse::FailedToDeleteSession(
@@ -1669,7 +1740,7 @@ where
             let state = kernel_session.state.read().await;
             state.status.clone()
         };
-        if status == models::Status::Exited {
+        if matches!(status, models::Status::Exited | models::Status::Suspended) {
             let err = KSError::SessionNotRunning(session_id.clone());
             err.log();
             return Ok(KillSessionResponse::KillFailed(err.to_json(None)));
@@ -1728,6 +1799,12 @@ where
             Some(kernel_session) => kernel_session,
             None => return Ok(StartSessionResponse::SessionNotFound),
         };
+
+        if kernel_session.state.read().await.status == models::Status::Suspended {
+            return Ok(StartSessionResponse::StartFailed(Self::suspended_error(
+                "The session is suspended; resume it instead",
+            )));
+        }
 
         // Attempt to start the kernel; blocks until the kernel sockets are
         // connected or a failure occurs
@@ -1876,6 +1953,19 @@ where
             }
         };
 
+        {
+            let state = session.state.read().await;
+            if matches!(
+                state.status,
+                models::Status::Suspending | models::Status::Suspended
+            ) || state.restore.is_some()
+            {
+                return Ok(RestartSessionResponse::RestartFailed(Self::suspended_error(
+                    "The session is suspended or restoring; finish or discard the restore before restarting",
+                )));
+            }
+        }
+
         let working_dir = restart_session
             .as_ref()
             .and_then(|rs| rs.working_directory.as_ref())
@@ -1892,6 +1982,244 @@ where
             Ok(_) => Ok(RestartSessionResponse::Restarted(serde_json::Value::Null)),
             Err(e) => Ok(RestartSessionResponse::RestartFailed(e)),
         }
+    }
+
+    async fn suspend_session(
+        &self,
+        session_id: String,
+        req: models::SuspendSession,
+        context: &C,
+    ) -> Result<SuspendSessionResponse, ApiError> {
+        info!("suspend_session(\"{}\")", session_id);
+        if !self.validate_token(context) {
+            return Ok(SuspendSessionResponse::Unauthorized);
+        }
+        let Some(session) = self.find_session(session_id.clone()) else {
+            if Self::stored_session(&session_id).is_some() {
+                return Ok(SuspendSessionResponse::InvalidRequest(
+                    SuspendError::InvalidState("The session is not running in this server".into())
+                        .to_model(),
+                ));
+            }
+            return Ok(SuspendSessionResponse::SessionNotFound);
+        };
+        let result = if req.dry_run == Some(true) {
+            session.suspend_check(&req).await
+        } else {
+            session.suspend(&req).await
+        };
+        Ok(match result {
+            Err(e) => SuspendSessionResponse::InvalidRequest(e.to_model()),
+            Ok(check) if req.dry_run == Some(true) => SuspendSessionResponse::DryRunResult(check),
+            Ok(check) if check.blockers.is_empty() => {
+                SuspendSessionResponse::SuspendStarted(serde_json::json!({}))
+            }
+            Ok(check) => SuspendSessionResponse::TheSessionCannotBeSuspended(check),
+        })
+    }
+
+    async fn cancel_suspend(
+        &self,
+        session_id: String,
+        context: &C,
+    ) -> Result<CancelSuspendResponse, ApiError> {
+        info!("cancel_suspend(\"{}\")", session_id);
+        if !self.validate_token(context) {
+            return Ok(CancelSuspendResponse::Unauthorized);
+        }
+        let Some(session) = self.find_session(session_id) else {
+            return Ok(CancelSuspendResponse::SessionNotFound);
+        };
+        Ok(match session.cancel_suspend().await {
+            Ok(()) => CancelSuspendResponse::CancelRequested(serde_json::json!({})),
+            Err(e) => CancelSuspendResponse::InvalidRequest(e.to_model()),
+        })
+    }
+
+    async fn resume_session(
+        &self,
+        session_id: String,
+        req: Option<models::ResumeSession>,
+        context: &C,
+    ) -> Result<ResumeSessionResponse, ApiError> {
+        info!("resume_session(\"{}\")", session_id);
+        if !self.validate_token(context) {
+            return Ok(ResumeSessionResponse::Unauthorized);
+        }
+        let invalid = |e: SuspendError| Ok(ResumeSessionResponse::InvalidRequest(e.to_model()));
+        let Some(store) = suspend::store() else {
+            return invalid(SuspendError::Disabled);
+        };
+        let existing = self.find_session(session_id.clone());
+        let record = match store.load(&session_id) {
+            Ok(record) => record,
+            Err(suspend::store::StoreError::NotFound(_)) if existing.is_none() => {
+                return Ok(ResumeSessionResponse::SessionNotFound)
+            }
+            Err(e) => return invalid(e.into()),
+        };
+        if record.state != RecordState::Suspended {
+            return invalid(SuspendError::InvalidState(format!(
+                "The session is {:?}",
+                record.state
+            )));
+        }
+        if let Some(session) = &existing {
+            let status = session.state.read().await.status;
+            if status != models::Status::Suspended {
+                return invalid(SuspendError::InvalidState(format!(
+                    "The session is {}",
+                    status
+                )));
+            }
+        }
+        if let Err(e) = store.acquire(&session_id) {
+            return invalid(SuspendError::InvalidState(e.to_string()));
+        }
+        let req = req.unwrap_or_else(models::ResumeSession::new);
+        let record = match store.update(&session_id, |r| {
+            r.state = RecordState::Resuming;
+            r.resume_attempts += 1;
+            r.last_error = None;
+            if let Some(metadata) = &req.client_metadata {
+                r.client_metadata = Some(metadata.clone());
+            }
+        }) {
+            Ok(record) => record,
+            Err(e) => {
+                store.release(&session_id);
+                return invalid(e.into());
+            }
+        };
+
+        // A fresh launch spec from the client wins over the stored one, but
+        // the session goes back to the directory it was suspended in
+        let mut model = req.launch.unwrap_or_else(|| record.launch.clone());
+        model.session_id = session_id.clone();
+        if std::path::Path::new(&record.launch.working_directory).is_dir() {
+            model.working_directory = record.launch.working_directory.clone();
+        }
+        model.client_metadata = record.client_metadata.clone();
+        model.workspace_key = record.workspace_id.clone();
+
+        let session = match existing {
+            Some(session) => session.relaunch(model).await,
+            None => {
+                let key = hex::encode(rand::Rng::gen::<[u8; 16]>(&mut rand::thread_rng()));
+                KernelSession::new(
+                    model,
+                    key,
+                    self.idle_nudge_tx.clone(),
+                    self.reserved_ports.clone(),
+                    Arc::downgrade(&self.mcp),
+                )
+                .await
+            }
+        };
+        let session = match session {
+            Ok(session) => session,
+            Err(e) => {
+                let _ = store.update(&session_id, |r| {
+                    r.state = RecordState::Suspended;
+                    r.last_error = Some(e.to_string());
+                });
+                store.release(&session_id);
+                return invalid(SuspendError::Failed(e.to_string()));
+            }
+        };
+        {
+            let mut sessions = self.kernel_sessions.write().unwrap();
+            sessions.retain(|s| s.connection.session_id != session_id);
+            sessions.push(session.clone());
+        }
+
+        Ok(
+            match session
+                .resume(record, req.background.unwrap_or(false))
+                .await
+            {
+                Ok(result) => ResumeSessionResponse::Resumed(result),
+                Err(ResumeError::Startup(e)) => ResumeSessionResponse::ResumeFailed(e),
+                Err(ResumeError::Failed(e)) => ResumeSessionResponse::InvalidRequest(e.to_model()),
+            },
+        )
+    }
+
+    async fn restore_session(
+        &self,
+        session_id: String,
+        req: models::RestoreAction,
+        context: &C,
+    ) -> Result<RestoreSessionResponse, ApiError> {
+        info!("restore_session(\"{}\", {})", session_id, req.action);
+        if !self.validate_token(context) {
+            return Ok(RestoreSessionResponse::Unauthorized);
+        }
+        let Some(session) = self.find_session(session_id) else {
+            return Ok(RestoreSessionResponse::SessionNotFound);
+        };
+        Ok(match session.restore_control(&req).await {
+            Ok(()) => RestoreSessionResponse::Done(serde_json::json!({})),
+            Err(e) => RestoreSessionResponse::InvalidRequest(e.to_model()),
+        })
+    }
+
+    async fn get_suspended_variables(
+        &self,
+        session_id: String,
+        context: &C,
+    ) -> Result<GetSuspendedVariablesResponse, ApiError> {
+        if !self.validate_token(context) {
+            return Ok(GetSuspendedVariablesResponse::Unauthorized);
+        }
+        let Some(store) = suspend::store() else {
+            return Ok(GetSuspendedVariablesResponse::InvalidRequest(
+                SuspendError::Disabled.to_model(),
+            ));
+        };
+        let Ok(record) = store.load(&session_id) else {
+            return Ok(GetSuspendedVariablesResponse::SessionNotFound);
+        };
+        let path = store
+            .kernel_path(&session_id, &record.kernel_dir)
+            .map(|p| p.join("variables.json"));
+        let variables = path
+            .ok()
+            .and_then(|p| std::fs::read(p).ok())
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_else(|| serde_json::json!({ "version": 1, "variables": [] }));
+        Ok(GetSuspendedVariablesResponse::SavedVariables(variables))
+    }
+
+    async fn suspend_all(
+        &self,
+        req: models::SuspendAll,
+        context: &C,
+    ) -> Result<SuspendAllResponse, ApiError> {
+        info!("suspend_all({:?})", req.mode);
+        if !self.validate_token(context) {
+            return Ok(SuspendAllResponse::Unauthorized);
+        }
+        if suspend::store().is_none() {
+            return Ok(SuspendAllResponse::InvalidRequest(
+                SuspendError::Disabled.to_model(),
+            ));
+        }
+        let sessions = self.kernel_sessions.read().unwrap().clone();
+        Ok(match suspend::policy::suspend_all(sessions, &req).await {
+            (true, result) => SuspendAllResponse::Results(result),
+            (false, result) => SuspendAllResponse::Refused(result),
+        })
+    }
+
+    async fn get_suspend_store(&self, context: &C) -> Result<GetSuspendStoreResponse, ApiError> {
+        if !self.validate_token(context) {
+            return Ok(GetSuspendStoreResponse::Unauthorized);
+        }
+        Ok(match suspend::store() {
+            Some(store) => GetSuspendStoreResponse::TheSuspendStore(store.status()),
+            None => GetSuspendStoreResponse::SuspendIsNotEnabled(SuspendError::Disabled.to_model()),
+        })
     }
 
     async fn server_status(
@@ -1947,7 +2275,10 @@ where
                     None => state.idle_since,
                 };
             }
-            if state.status != models::Status::Exited {
+            if !matches!(
+                state.status,
+                models::Status::Exited | models::Status::Suspended
+            ) {
                 active += 1;
             }
         }
@@ -2224,12 +2555,16 @@ where
         &self,
         configuration: models::ServerConfiguration,
         context: &C,
-    ) -> Result<kallichore_api::SetServerConfigurationResponse, ApiError> {
+    ) -> Result<SetServerConfigurationResponse, ApiError> {
         let ctx_span: &dyn Has<XSpanIdString> = context;
         info!(
             "set_server_configuration - X-Span-ID: {:?}",
             ctx_span.get().0.clone()
         );
+
+        if !self.validate_token(context) {
+            return Ok(SetServerConfigurationResponse::Unauthorized);
+        }
 
         // Check if idle_shutdown_hours is provided in the configuration
         if let Some(idle_hours) = configuration.idle_shutdown_hours {
@@ -2242,13 +2577,11 @@ where
                 match u16::try_from(idle_hours) {
                     Ok(hours) => Some(hours),
                     Err(_) => {
-                        return Ok(kallichore_api::SetServerConfigurationResponse::Error(
-                            models::Error {
-                                code: "400".to_string(),
-                                message: "idle_shutdown_hours is too large".to_string(),
-                                details: None,
-                            },
-                        ));
+                        return Ok(SetServerConfigurationResponse::Error(models::Error {
+                            code: "400".to_string(),
+                            message: "idle_shutdown_hours is too large".to_string(),
+                            details: None,
+                        }));
                     }
                 }
             };
@@ -2256,13 +2589,11 @@ where
             // Update the stored value by sending a message to the idle_poll_task
             if let Err(e) = self.idle_config_update_tx.send(new_idle_hours).await {
                 log::error!("Failed to send idle configuration update: {:?}", e);
-                return Ok(kallichore_api::SetServerConfigurationResponse::Error(
-                    models::Error {
-                        code: "500".to_string(),
-                        message: "Failed to update idle shutdown configuration".to_string(),
-                        details: Some(e.to_string()),
-                    },
-                ));
+                return Ok(SetServerConfigurationResponse::Error(models::Error {
+                    code: "500".to_string(),
+                    message: "Failed to update idle shutdown configuration".to_string(),
+                    details: Some(e.to_string()),
+                }));
             }
 
             // Update the stored value in the Server struct using the thread-safe RwLock
@@ -2276,13 +2607,11 @@ where
         if let Some(interval_ms) = configuration.resource_sample_interval_ms {
             // Validate the value (must be non-negative)
             if interval_ms < 0 {
-                return Ok(kallichore_api::SetServerConfigurationResponse::Error(
-                    models::Error {
-                        code: "400".to_string(),
-                        message: "resource_sample_interval_ms must be non-negative".to_string(),
-                        details: None,
-                    },
-                ));
+                return Ok(SetServerConfigurationResponse::Error(models::Error {
+                    code: "400".to_string(),
+                    message: "resource_sample_interval_ms must be non-negative".to_string(),
+                    details: None,
+                }));
             }
 
             // Enforce a minimum interval of 100 ms so we don't try to sample
@@ -2297,14 +2626,11 @@ where
             // Update the stored value by sending a message to the resource monitor
             if let Err(e) = self.resource_interval_update_tx.send(new_interval_ms).await {
                 log::error!("Failed to send resource interval update: {:?}", e);
-                return Ok(kallichore_api::SetServerConfigurationResponse::Error(
-                    models::Error {
-                        code: "500".to_string(),
-                        message: "Failed to update resource sample interval configuration"
-                            .to_string(),
-                        details: Some(e.to_string()),
-                    },
-                ));
+                return Ok(SetServerConfigurationResponse::Error(models::Error {
+                    code: "500".to_string(),
+                    message: "Failed to update resource sample interval configuration".to_string(),
+                    details: Some(e.to_string()),
+                }));
             }
 
             // Note: The shared storage is updated by the resource monitor task itself
@@ -2330,11 +2656,9 @@ where
         }
 
         // Return success
-        Ok(
-            kallichore_api::SetServerConfigurationResponse::ConfigurationUpdated(
-                serde_json::Value::Null,
-            ),
-        )
+        Ok(SetServerConfigurationResponse::ConfigurationUpdated(
+            serde_json::Value::Null,
+        ))
     }
 }
 

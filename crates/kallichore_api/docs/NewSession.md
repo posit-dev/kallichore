@@ -20,6 +20,8 @@ Name | Type | Description | Notes
 **startup_environment** | [***models::StartupEnvironment**](startupEnvironment.md) |  | 
 **startup_environment_arg** | **String** | The command or script to run before starting the session | [optional] [default to None]
 **workspace_id** | **String** | The MCP workspace creating the session, if the client has registered one. The session belongs to that workspace: agents reach it through that workspace's MCP endpoint and no other. | [optional] [default to None]
+**client_metadata** | [***serde_json::Value**](.md) | Opaque data the client needs to rebuild the session after a suspend. Stored and returned verbatim. | [optional] [default to None]
+**workspace_key** | **String** | The client's key for the workspace the session belongs to, recorded with the session when it is suspended. Not the MCP workspace ID. | [optional] [default to None]
 
 [[Back to Model list]](../README.md#documentation-for-models) [[Back to API list]](../README.md#documentation-for-api-endpoints) [[Back to README]](../README.md)
 

@@ -98,13 +98,15 @@ use swagger::auth::Authorization;
 
 use kallichore_api::server::MakeService;
 use kallichore_api::{
-    AdoptSessionResponse, Api, ChannelsUpgradeResponse, ClientHeartbeatResponse,
-    ConnectionInfoResponse, DeleteSessionResponse, DeregisterMcpWorkspaceResponse,
-    ExecuteCodeResponse, GetServerConfigurationResponse, GetSessionHistoryResponse,
-    GetSessionResponse, InterruptSessionResponse, KillSessionResponse, ListSessionsResponse,
-    McpWorkspaceChannelResponse, NewSessionResponse, RegisterMcpWorkspaceResponse,
-    RestartSessionResponse, ServerStatusResponse, SetServerConfigurationResponse,
-    ShutdownServerResponse, StartSessionResponse,
+    AdoptSessionResponse, Api, CancelSuspendResponse, ChannelsUpgradeResponse,
+    ClientHeartbeatResponse, ConnectionInfoResponse, DeleteSessionResponse,
+    DeregisterMcpWorkspaceResponse, ExecuteCodeResponse, GetServerConfigurationResponse,
+    GetSessionHistoryResponse, GetSessionResponse, GetSuspendStoreResponse,
+    GetSuspendedVariablesResponse, InterruptSessionResponse, KillSessionResponse,
+    ListSessionsResponse, McpWorkspaceChannelResponse, NewSessionResponse,
+    RegisterMcpWorkspaceResponse, RestartSessionResponse, RestoreSessionResponse,
+    ResumeSessionResponse, ServerStatusResponse, SetServerConfigurationResponse,
+    ShutdownServerResponse, StartSessionResponse, SuspendAllResponse, SuspendSessionResponse,
 };
 use std::error::Error;
 use swagger::ApiError;
@@ -135,6 +137,15 @@ where
     ) -> Result<GetServerConfigurationResponse, ApiError> {
         info!(
             "get_server_configuration() - X-Span-ID: {:?}",
+            context.get().0.clone()
+        );
+        Err(ApiError("Api-Error: Operation is NOT implemented".into()))
+    }
+
+    /// Get the state of the suspend store
+    async fn get_suspend_store(&self, context: &C) -> Result<GetSuspendStoreResponse, ApiError> {
+        info!(
+            "get_suspend_store() - X-Span-ID: {:?}",
             context.get().0.clone()
         );
         Err(ApiError("Api-Error: Operation is NOT implemented".into()))
@@ -203,6 +214,20 @@ where
         Err(ApiError("Api-Error: Operation is NOT implemented".into()))
     }
 
+    /// Suspend several sessions
+    async fn suspend_all(
+        &self,
+        suspend_all: models::SuspendAll,
+        context: &C,
+    ) -> Result<SuspendAllResponse, ApiError> {
+        info!(
+            "suspend_all({:?}) - X-Span-ID: {:?}",
+            suspend_all,
+            context.get().0.clone()
+        );
+        Err(ApiError("Api-Error: Operation is NOT implemented".into()))
+    }
+
     /// Adopt an existing session
     async fn adopt_session(
         &self,
@@ -214,6 +239,20 @@ where
             "adopt_session(\"{}\", {:?}) - X-Span-ID: {:?}",
             session_id,
             connection_info,
+            context.get().0.clone()
+        );
+        Err(ApiError("Api-Error: Operation is NOT implemented".into()))
+    }
+
+    /// Cancel a suspend in progress
+    async fn cancel_suspend(
+        &self,
+        session_id: String,
+        context: &C,
+    ) -> Result<CancelSuspendResponse, ApiError> {
+        info!(
+            "cancel_suspend(\"{}\") - X-Span-ID: {:?}",
+            session_id,
             context.get().0.clone()
         );
         Err(ApiError("Api-Error: Operation is NOT implemented".into()))
@@ -319,6 +358,20 @@ where
         Err(ApiError("Api-Error: Operation is NOT implemented".into()))
     }
 
+    /// Get the variables a suspended session saved
+    async fn get_suspended_variables(
+        &self,
+        session_id: String,
+        context: &C,
+    ) -> Result<GetSuspendedVariablesResponse, ApiError> {
+        info!(
+            "get_suspended_variables(\"{}\") - X-Span-ID: {:?}",
+            session_id,
+            context.get().0.clone()
+        );
+        Err(ApiError("Api-Error: Operation is NOT implemented".into()))
+    }
+
     /// Interrupt session
     async fn interrupt_session(
         &self,
@@ -377,6 +430,38 @@ where
         Err(ApiError("Api-Error: Operation is NOT implemented".into()))
     }
 
+    /// Control the restore of a resumed session
+    async fn restore_session(
+        &self,
+        session_id: String,
+        restore_action: models::RestoreAction,
+        context: &C,
+    ) -> Result<RestoreSessionResponse, ApiError> {
+        info!(
+            "restore_session(\"{}\", {:?}) - X-Span-ID: {:?}",
+            session_id,
+            restore_action,
+            context.get().0.clone()
+        );
+        Err(ApiError("Api-Error: Operation is NOT implemented".into()))
+    }
+
+    /// Resume a suspended session
+    async fn resume_session(
+        &self,
+        session_id: String,
+        resume_session: Option<models::ResumeSession>,
+        context: &C,
+    ) -> Result<ResumeSessionResponse, ApiError> {
+        info!(
+            "resume_session(\"{}\", {:?}) - X-Span-ID: {:?}",
+            session_id,
+            resume_session,
+            context.get().0.clone()
+        );
+        Err(ApiError("Api-Error: Operation is NOT implemented".into()))
+    }
+
     /// Start a session
     async fn start_session(
         &self,
@@ -386,6 +471,22 @@ where
         info!(
             "start_session(\"{}\") - X-Span-ID: {:?}",
             session_id,
+            context.get().0.clone()
+        );
+        Err(ApiError("Api-Error: Operation is NOT implemented".into()))
+    }
+
+    /// Suspend a session
+    async fn suspend_session(
+        &self,
+        session_id: String,
+        suspend_session: models::SuspendSession,
+        context: &C,
+    ) -> Result<SuspendSessionResponse, ApiError> {
+        info!(
+            "suspend_session(\"{}\", {:?}) - X-Span-ID: {:?}",
+            session_id,
+            suspend_session,
             context.get().0.clone()
         );
         Err(ApiError("Api-Error: Operation is NOT implemented".into()))

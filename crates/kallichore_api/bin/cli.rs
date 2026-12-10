@@ -6,13 +6,15 @@ use log::{debug, info};
 // models may be unused if all inputs are primitive types
 #[allow(unused_imports)]
 use kallichore_api::{
-    models, AdoptSessionResponse, ApiNoContext, ChannelsUpgradeResponse, Client,
-    ClientHeartbeatResponse, ConnectionInfoResponse, ContextWrapperExt, DeleteSessionResponse,
-    DeregisterMcpWorkspaceResponse, ExecuteCodeResponse, GetServerConfigurationResponse,
-    GetSessionHistoryResponse, GetSessionResponse, InterruptSessionResponse, KillSessionResponse,
-    ListSessionsResponse, McpWorkspaceChannelResponse, NewSessionResponse,
-    RegisterMcpWorkspaceResponse, RestartSessionResponse, ServerStatusResponse,
-    SetServerConfigurationResponse, ShutdownServerResponse, StartSessionResponse,
+    models, AdoptSessionResponse, ApiNoContext, CancelSuspendResponse, ChannelsUpgradeResponse,
+    Client, ClientHeartbeatResponse, ConnectionInfoResponse, ContextWrapperExt,
+    DeleteSessionResponse, DeregisterMcpWorkspaceResponse, ExecuteCodeResponse,
+    GetServerConfigurationResponse, GetSessionHistoryResponse, GetSessionResponse,
+    GetSuspendStoreResponse, GetSuspendedVariablesResponse, InterruptSessionResponse,
+    KillSessionResponse, ListSessionsResponse, McpWorkspaceChannelResponse, NewSessionResponse,
+    RegisterMcpWorkspaceResponse, RestartSessionResponse, RestoreSessionResponse,
+    ResumeSessionResponse, ServerStatusResponse, SetServerConfigurationResponse,
+    ShutdownServerResponse, StartSessionResponse, SuspendAllResponse, SuspendSessionResponse,
 };
 use simple_logger::SimpleLogger;
 use swagger::{AuthData, ContextBuilder, EmptyContext, Push, XSpanIdString};
@@ -79,6 +81,8 @@ enum Operation {
     },
     /// Get the server configuration
     GetServerConfiguration {},
+    /// Get the state of the suspend store
+    GetSuspendStore {},
     /// List active sessions
     ListSessions {},
     /// Create a new session
@@ -100,12 +104,19 @@ enum Operation {
     },
     /// Shut down all sessions and the server itself
     ShutdownServer {},
+    /// Suspend several sessions
+    SuspendAll {
+        #[clap(value_parser = parse_json::<models::SuspendAll>)]
+        suspend_all: models::SuspendAll,
+    },
     /// Adopt an existing session
     AdoptSession {
         session_id: String,
         #[clap(value_parser = parse_json::<models::ConnectionInfo>)]
         connection_info: models::ConnectionInfo,
     },
+    /// Cancel a suspend in progress
+    CancelSuspend { session_id: String },
     /// Upgrade to a WebSocket or domain socket for channel communication
     ChannelsUpgrade { session_id: String },
     /// Get Jupyter connection information for the session
@@ -124,6 +135,8 @@ enum Operation {
     GetSession { session_id: String },
     /// Get the session's execution history
     GetSessionHistory { session_id: String },
+    /// Get the variables a suspended session saved
+    GetSuspendedVariables { session_id: String },
     /// Interrupt session
     InterruptSession { session_id: String },
     /// Force quit session
@@ -136,8 +149,26 @@ enum Operation {
         #[clap(value_parser = parse_json::<models::RestartSession>)]
         restart_session: Option<models::RestartSession>,
     },
+    /// Control the restore of a resumed session
+    RestoreSession {
+        session_id: String,
+        #[clap(value_parser = parse_json::<models::RestoreAction>)]
+        restore_action: models::RestoreAction,
+    },
+    /// Resume a suspended session
+    ResumeSession {
+        session_id: String,
+        #[clap(value_parser = parse_json::<models::ResumeSession>)]
+        resume_session: Option<models::ResumeSession>,
+    },
     /// Start a session
     StartSession { session_id: String },
+    /// Suspend a session
+    SuspendSession {
+        session_id: String,
+        #[clap(value_parser = parse_json::<models::SuspendSession>)]
+        suspend_session: models::SuspendSession,
+    },
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "ios")))]
@@ -238,6 +269,22 @@ async fn main() -> Result<()> {
                 }
             }
         }
+        Operation::GetSuspendStore {} => {
+            info!("Performing a GetSuspendStore request");
+
+            let result = client.get_suspend_store().await?;
+            debug!("Result: {:?}", result);
+
+            match result {
+                GetSuspendStoreResponse::TheSuspendStore(body) => {
+                    "TheSuspendStore\n".to_string() + &serde_json::to_string_pretty(&body)?
+                }
+                GetSuspendStoreResponse::SuspendIsNotEnabled(body) => {
+                    "SuspendIsNotEnabled\n".to_string() + &serde_json::to_string_pretty(&body)?
+                }
+                GetSuspendStoreResponse::Unauthorized => "Unauthorized\n".to_string(),
+            }
+        }
         Operation::ListSessions {} => {
             info!("Performing a ListSessions request");
 
@@ -319,6 +366,7 @@ async fn main() -> Result<()> {
                 SetServerConfigurationResponse::Error(body) => {
                     "Error\n".to_string() + &serde_json::to_string_pretty(&body)?
                 }
+                SetServerConfigurationResponse::Unauthorized => "Unauthorized\n".to_string(),
             }
         }
         Operation::ShutdownServer {} => {
@@ -335,6 +383,25 @@ async fn main() -> Result<()> {
                     "ShutdownFailed\n".to_string() + &serde_json::to_string_pretty(&body)?
                 }
                 ShutdownServerResponse::Unauthorized => "Unauthorized\n".to_string(),
+            }
+        }
+        Operation::SuspendAll { suspend_all } => {
+            info!("Performing a SuspendAll request");
+
+            let result = client.suspend_all(suspend_all).await?;
+            debug!("Result: {:?}", result);
+
+            match result {
+                SuspendAllResponse::Results(body) => {
+                    "Results\n".to_string() + &serde_json::to_string_pretty(&body)?
+                }
+                SuspendAllResponse::Refused(body) => {
+                    "Refused\n".to_string() + &serde_json::to_string_pretty(&body)?
+                }
+                SuspendAllResponse::InvalidRequest(body) => {
+                    "InvalidRequest\n".to_string() + &serde_json::to_string_pretty(&body)?
+                }
+                SuspendAllResponse::Unauthorized => "Unauthorized\n".to_string(),
             }
         }
         Operation::AdoptSession {
@@ -355,6 +422,23 @@ async fn main() -> Result<()> {
                 }
                 AdoptSessionResponse::SessionNotFound => "SessionNotFound\n".to_string(),
                 AdoptSessionResponse::Unauthorized => "Unauthorized\n".to_string(),
+            }
+        }
+        Operation::CancelSuspend { session_id } => {
+            info!("Performing a CancelSuspend request on {:?}", (&session_id));
+
+            let result = client.cancel_suspend(session_id).await?;
+            debug!("Result: {:?}", result);
+
+            match result {
+                CancelSuspendResponse::CancelRequested(body) => {
+                    "CancelRequested\n".to_string() + &serde_json::to_string_pretty(&body)?
+                }
+                CancelSuspendResponse::InvalidRequest(body) => {
+                    "InvalidRequest\n".to_string() + &serde_json::to_string_pretty(&body)?
+                }
+                CancelSuspendResponse::SessionNotFound => "SessionNotFound\n".to_string(),
+                CancelSuspendResponse::Unauthorized => "Unauthorized\n".to_string(),
             }
         }
         Operation::ChannelsUpgrade { session_id } => {
@@ -494,6 +578,26 @@ async fn main() -> Result<()> {
                 GetSessionHistoryResponse::SessionNotFound => "SessionNotFound\n".to_string(),
             }
         }
+        Operation::GetSuspendedVariables { session_id } => {
+            info!(
+                "Performing a GetSuspendedVariables request on {:?}",
+                (&session_id)
+            );
+
+            let result = client.get_suspended_variables(session_id).await?;
+            debug!("Result: {:?}", result);
+
+            match result {
+                GetSuspendedVariablesResponse::SavedVariables(body) => {
+                    "SavedVariables\n".to_string() + &serde_json::to_string_pretty(&body)?
+                }
+                GetSuspendedVariablesResponse::InvalidRequest(body) => {
+                    "InvalidRequest\n".to_string() + &serde_json::to_string_pretty(&body)?
+                }
+                GetSuspendedVariablesResponse::SessionNotFound => "SessionNotFound\n".to_string(),
+                GetSuspendedVariablesResponse::Unauthorized => "Unauthorized\n".to_string(),
+            }
+        }
         Operation::InterruptSession { session_id } => {
             info!(
                 "Performing a InterruptSession request on {:?}",
@@ -571,6 +675,49 @@ async fn main() -> Result<()> {
                 RestartSessionResponse::SessionNotFound => "SessionNotFound\n".to_string(),
             }
         }
+        Operation::RestoreSession {
+            session_id,
+            restore_action,
+        } => {
+            info!("Performing a RestoreSession request on {:?}", (&session_id));
+
+            let result = client.restore_session(session_id, restore_action).await?;
+            debug!("Result: {:?}", result);
+
+            match result {
+                RestoreSessionResponse::Done(body) => {
+                    "Done\n".to_string() + &serde_json::to_string_pretty(&body)?
+                }
+                RestoreSessionResponse::InvalidRequest(body) => {
+                    "InvalidRequest\n".to_string() + &serde_json::to_string_pretty(&body)?
+                }
+                RestoreSessionResponse::SessionNotFound => "SessionNotFound\n".to_string(),
+                RestoreSessionResponse::Unauthorized => "Unauthorized\n".to_string(),
+            }
+        }
+        Operation::ResumeSession {
+            session_id,
+            resume_session,
+        } => {
+            info!("Performing a ResumeSession request on {:?}", (&session_id));
+
+            let result = client.resume_session(session_id, resume_session).await?;
+            debug!("Result: {:?}", result);
+
+            match result {
+                ResumeSessionResponse::Resumed(body) => {
+                    "Resumed\n".to_string() + &serde_json::to_string_pretty(&body)?
+                }
+                ResumeSessionResponse::ResumeFailed(body) => {
+                    "ResumeFailed\n".to_string() + &serde_json::to_string_pretty(&body)?
+                }
+                ResumeSessionResponse::InvalidRequest(body) => {
+                    "InvalidRequest\n".to_string() + &serde_json::to_string_pretty(&body)?
+                }
+                ResumeSessionResponse::SessionNotFound => "SessionNotFound\n".to_string(),
+                ResumeSessionResponse::Unauthorized => "Unauthorized\n".to_string(),
+            }
+        }
         Operation::StartSession { session_id } => {
             info!("Performing a StartSession request on {:?}", (&session_id));
 
@@ -586,6 +733,33 @@ async fn main() -> Result<()> {
                 }
                 StartSessionResponse::SessionNotFound => "SessionNotFound\n".to_string(),
                 StartSessionResponse::Unauthorized => "Unauthorized\n".to_string(),
+            }
+        }
+        Operation::SuspendSession {
+            session_id,
+            suspend_session,
+        } => {
+            info!("Performing a SuspendSession request on {:?}", (&session_id));
+
+            let result = client.suspend_session(session_id, suspend_session).await?;
+            debug!("Result: {:?}", result);
+
+            match result {
+                SuspendSessionResponse::DryRunResult(body) => {
+                    "DryRunResult\n".to_string() + &serde_json::to_string_pretty(&body)?
+                }
+                SuspendSessionResponse::SuspendStarted(body) => {
+                    "SuspendStarted\n".to_string() + &serde_json::to_string_pretty(&body)?
+                }
+                SuspendSessionResponse::TheSessionCannotBeSuspended(body) => {
+                    "TheSessionCannotBeSuspended\n".to_string()
+                        + &serde_json::to_string_pretty(&body)?
+                }
+                SuspendSessionResponse::InvalidRequest(body) => {
+                    "InvalidRequest\n".to_string() + &serde_json::to_string_pretty(&body)?
+                }
+                SuspendSessionResponse::SessionNotFound => "SessionNotFound\n".to_string(),
+                SuspendSessionResponse::Unauthorized => "Unauthorized\n".to_string(),
             }
         }
     };

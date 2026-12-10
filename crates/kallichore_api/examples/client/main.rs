@@ -5,13 +5,15 @@ use clap::{Arg, Command};
 use futures::{future, stream, Stream};
 #[allow(unused_imports)]
 use kallichore_api::{
-    models, AdoptSessionResponse, Api, ApiNoContext, ChannelsUpgradeResponse, Claims, Client,
-    ClientHeartbeatResponse, ConnectionInfoResponse, ContextWrapperExt, DeleteSessionResponse,
-    DeregisterMcpWorkspaceResponse, ExecuteCodeResponse, GetServerConfigurationResponse,
-    GetSessionHistoryResponse, GetSessionResponse, InterruptSessionResponse, KillSessionResponse,
-    ListSessionsResponse, McpWorkspaceChannelResponse, NewSessionResponse,
-    RegisterMcpWorkspaceResponse, RestartSessionResponse, ServerStatusResponse,
-    SetServerConfigurationResponse, ShutdownServerResponse, StartSessionResponse,
+    models, AdoptSessionResponse, Api, ApiNoContext, CancelSuspendResponse,
+    ChannelsUpgradeResponse, Claims, Client, ClientHeartbeatResponse, ConnectionInfoResponse,
+    ContextWrapperExt, DeleteSessionResponse, DeregisterMcpWorkspaceResponse, ExecuteCodeResponse,
+    GetServerConfigurationResponse, GetSessionHistoryResponse, GetSessionResponse,
+    GetSuspendStoreResponse, GetSuspendedVariablesResponse, InterruptSessionResponse,
+    KillSessionResponse, ListSessionsResponse, McpWorkspaceChannelResponse, NewSessionResponse,
+    RegisterMcpWorkspaceResponse, RestartSessionResponse, RestoreSessionResponse,
+    ResumeSessionResponse, ServerStatusResponse, SetServerConfigurationResponse,
+    ShutdownServerResponse, StartSessionResponse, SuspendAllResponse, SuspendSessionResponse,
 };
 
 // NOTE: Set environment variable RUST_LOG to the name of the executable (or "cargo run") to activate console logging for all loglevels.
@@ -46,13 +48,16 @@ fn main() {
                 .value_parser([
                     "ClientHeartbeat",
                     "GetServerConfiguration",
+                    "GetSuspendStore",
                     "ListSessions",
                     "NewSession",
                     "RegisterMcpWorkspace",
                     "ServerStatus",
                     "SetServerConfiguration",
                     "ShutdownServer",
+                    "SuspendAll",
                     "AdoptSession",
+                    "CancelSuspend",
                     "ChannelsUpgrade",
                     "ConnectionInfo",
                     "DeleteSession",
@@ -60,11 +65,15 @@ fn main() {
                     "ExecuteCode",
                     "GetSession",
                     "GetSessionHistory",
+                    "GetSuspendedVariables",
                     "InterruptSession",
                     "KillSession",
                     "McpWorkspaceChannel",
                     "RestartSession",
+                    "RestoreSession",
+                    "ResumeSession",
                     "StartSession",
+                    "SuspendSession",
                 ])
                 .required(true)
                 .index(1),
@@ -160,6 +169,14 @@ fn main() {
                 (client.context() as &dyn Has<XSpanIdString>).get().clone()
             );
         }
+        Some("GetSuspendStore") => {
+            let result = rt.block_on(client.get_suspend_store());
+            info!(
+                "{:?} (X-Span-ID: {:?})",
+                result,
+                (client.context() as &dyn Has<XSpanIdString>).get().clone()
+            );
+        }
         Some("ListSessions") => {
             let result = rt.block_on(client.list_sessions());
             info!(
@@ -209,6 +226,14 @@ fn main() {
             );
         }
         /* Disabled because there's no example.
+        Some("SuspendAll") => {
+            let result = rt.block_on(client.suspend_all(
+                  ???
+            ));
+            info!("{:?} (X-Span-ID: {:?})", result, (client.context() as &dyn Has<XSpanIdString>).get().clone());
+        },
+        */
+        /* Disabled because there's no example.
         Some("AdoptSession") => {
             let result = rt.block_on(client.adopt_session(
                   "session_id_example".to_string(),
@@ -217,6 +242,14 @@ fn main() {
             info!("{:?} (X-Span-ID: {:?})", result, (client.context() as &dyn Has<XSpanIdString>).get().clone());
         },
         */
+        Some("CancelSuspend") => {
+            let result = rt.block_on(client.cancel_suspend("session_id_example".to_string()));
+            info!(
+                "{:?} (X-Span-ID: {:?})",
+                result,
+                (client.context() as &dyn Has<XSpanIdString>).get().clone()
+            );
+        }
         Some("ChannelsUpgrade") => {
             let result = rt.block_on(client.channels_upgrade("session_id_example".to_string()));
             info!(
@@ -275,6 +308,15 @@ fn main() {
                 (client.context() as &dyn Has<XSpanIdString>).get().clone()
             );
         }
+        Some("GetSuspendedVariables") => {
+            let result =
+                rt.block_on(client.get_suspended_variables("session_id_example".to_string()));
+            info!(
+                "{:?} (X-Span-ID: {:?})",
+                result,
+                (client.context() as &dyn Has<XSpanIdString>).get().clone()
+            );
+        }
         Some("InterruptSession") => {
             let result = rt.block_on(client.interrupt_session("session_id_example".to_string()));
             info!(
@@ -309,6 +351,23 @@ fn main() {
                 (client.context() as &dyn Has<XSpanIdString>).get().clone()
             );
         }
+        /* Disabled because there's no example.
+        Some("RestoreSession") => {
+            let result = rt.block_on(client.restore_session(
+                  "session_id_example".to_string(),
+                  ???
+            ));
+            info!("{:?} (X-Span-ID: {:?})", result, (client.context() as &dyn Has<XSpanIdString>).get().clone());
+        },
+        */
+        Some("ResumeSession") => {
+            let result = rt.block_on(client.resume_session("session_id_example".to_string(), None));
+            info!(
+                "{:?} (X-Span-ID: {:?})",
+                result,
+                (client.context() as &dyn Has<XSpanIdString>).get().clone()
+            );
+        }
         Some("StartSession") => {
             let result = rt.block_on(client.start_session("session_id_example".to_string()));
             info!(
@@ -317,6 +376,15 @@ fn main() {
                 (client.context() as &dyn Has<XSpanIdString>).get().clone()
             );
         }
+        /* Disabled because there's no example.
+        Some("SuspendSession") => {
+            let result = rt.block_on(client.suspend_session(
+                  "session_id_example".to_string(),
+                  ???
+            ));
+            info!("{:?} (X-Span-ID: {:?})", result, (client.context() as &dyn Has<XSpanIdString>).get().clone());
+        },
+        */
         _ => {
             panic!("Invalid operation provided")
         }

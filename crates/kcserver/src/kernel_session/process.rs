@@ -107,25 +107,26 @@ impl ProcessMonitor {
             }
         }
 
-        // We are now exited; mark the kernel as such
-        {
+        // We are now exited (or suspended); mark the kernel as such
+        let status = {
             let mut state = self.state.write().await;
+            let status = state.status_after_exit();
             state
-                .set_status(
-                    models::Status::Exited,
-                    Some(String::from("child process exited")),
-                )
+                .set_status(status, Some(String::from("child process exited")))
                 .await;
-        }
+            status
+        };
 
         // Notify anyone listening that the kernel has exited
         self.exit_event.notify(usize::MAX);
 
-        let event = WebsocketMessage::Kernel(KernelMessage::Exited(code));
-        self.ws_json_tx
-            .send(event)
-            .await
-            .expect("Failed to send exit event to client");
+        if status == models::Status::Exited {
+            let event = WebsocketMessage::Kernel(KernelMessage::Exited(code));
+            self.ws_json_tx
+                .send(event)
+                .await
+                .expect("Failed to send exit event to client");
+        }
     }
 
     /// Stream output from a child process to the WebSocket.

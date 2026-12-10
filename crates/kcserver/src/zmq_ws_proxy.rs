@@ -25,7 +25,7 @@ use zeromq::{
 use crate::{
     connection_file::ConnectionFile,
     heartbeat::HeartbeatMonitor,
-    jupyter_messages::{ExecutionState, JupyterMsg},
+    jupyter_messages::{ExecutionState, JupyterMsg, JupyterStatus},
     kernel_connection::KernelConnection,
     kernel_session::make_message_id,
     kernel_state::KernelState,
@@ -486,7 +486,11 @@ impl ZmqWsProxy {
             JupyterMsg::ExecuteRequest(_) => {
                 // Queue the message for execution
                 let mut state = self.state.write().await;
-                if !state.execution_queue.process_request(msg.clone()) {
+                let held = state.status == models::Status::Suspending;
+                if held {
+                    state.execution_queue.pending.push_back(msg.clone());
+                }
+                if held || !state.execution_queue.process_request(msg.clone()) {
                     // The request was queued for later execution and should not
                     // be processed right now; don't deliver it to the socket.
                     // Instead, just tell the client that we have queued the
@@ -521,6 +525,16 @@ impl ZmqWsProxy {
             _ => {
                 // Do nothing for other message types
             }
+        }
+
+        if msg.channel == JupyterChannel::Control {
+            let mut state = self.state.write().await;
+            // Kernels that publish no status for control requests would
+            // otherwise grow this forever
+            if state.control_requests.len() > 256 {
+                state.control_requests.clear();
+            }
+            state.control_requests.insert(msg.header.msg_id.clone());
         }
 
         // Convert the message to a wire message using the protocol version
@@ -561,6 +575,21 @@ impl ZmqWsProxy {
             }
         }
         Ok(())
+    }
+
+    /// Whether an IOPub status message should leave the session status alone.
+    async fn ignores_status(&self, message: &JupyterMessage, status: &JupyterStatus) -> bool {
+        let mut state = self.state.write().await;
+        let control = match message.parent_header {
+            Some(ref parent) if state.control_requests.contains(&parent.msg_id) => {
+                if matches!(status.execution_state, ExecutionState::Idle) {
+                    state.control_requests.remove(&parent.msg_id);
+                }
+                true
+            }
+            _ => false,
+        };
+        control || state.status == models::Status::Suspending
     }
 
     /// Forward a message from a ZeroMQ socket to a WebSocket channel.
@@ -607,6 +636,9 @@ impl ZmqWsProxy {
 
         let jupyter = JupyterMsg::from(message.clone());
         match jupyter {
+            // Status around a control request is not the session's, and while
+            // suspending no status is: either would release held executions.
+            JupyterMsg::Status(status) if self.ignores_status(&message, &status).await => {}
             JupyterMsg::Status(status) => {
                 // Write the new status to the kernel state
                 let state = {
