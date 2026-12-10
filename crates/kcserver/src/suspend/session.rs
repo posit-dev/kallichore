@@ -57,9 +57,12 @@ fn blockers_of(content: &serde_json::Value) -> Vec<models::Blocker> {
 }
 
 fn unserializable_of(req: &models::SuspendSession) -> &'static str {
-    match req.unserializable {
-        Some(models::UnserializableAction::Block) => "block",
-        _ => "skip",
+    match req
+        .unserializable
+        .unwrap_or_else(|| super::policy::settings().unserializable)
+    {
+        models::UnserializableAction::Block => "block",
+        models::UnserializableAction::Skip => "skip",
     }
 }
 
@@ -144,14 +147,15 @@ impl KernelSession {
         check.object_count = reply["object_count"].as_i64();
 
         let used = store.used_bytes();
-        if used + estimate > store.max_bytes {
+        let max_bytes = store.max_bytes();
+        if used + estimate > max_bytes {
             check.blockers.push(blocker(
                 "cache_full",
                 format!(
                     "The session needs about {} bytes but the suspend cache has {} of {} bytes free",
                     estimate,
-                    store.max_bytes.saturating_sub(used),
-                    store.max_bytes
+                    max_bytes.saturating_sub(used),
+                    max_bytes
                 ),
             ));
         }
@@ -204,7 +208,7 @@ impl KernelSession {
                 return Err(e);
             }
         };
-        let budget = store.max_bytes.saturating_sub(store.used_bytes());
+        let budget = store.max_bytes().saturating_sub(store.used_bytes());
         let unserializable = unserializable_of(req);
         let session = self.clone();
         tokio::spawn(async move {
@@ -517,7 +521,10 @@ impl KernelSession {
     /// after 10 seconds.
     pub async fn stop_kernel(&self) {
         let exited = self.exit_event.listen();
-        if self.state.read().await.process_id.is_none() {
+        if matches!(
+            self.state.read().await.status,
+            models::Status::Exited | models::Status::Suspended | models::Status::Uninitialized
+        ) {
             return;
         }
         let _ = self.shutdown().await;

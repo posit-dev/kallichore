@@ -7524,6 +7524,29 @@ pub struct ServerConfiguration {
     #[serde(rename = "log_level")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub log_level: Option<models::ServerConfigurationLogLevel>,
+
+    #[serde(rename = "shutdown_action")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shutdown_action: Option<models::ShutdownAction>,
+
+    /// The most bytes the suspend store may hold
+    #[serde(rename = "suspend_max_bytes")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suspend_max_bytes: Option<i64>,
+
+    /// Days after which suspended sessions are deleted; 0 means never
+    #[serde(rename = "suspend_expire_days")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suspend_expire_days: Option<i32>,
+
+    #[serde(rename = "suspend_unserializable")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suspend_unserializable: Option<models::UnserializableAction>,
+
+    /// With shutdown_action `suspend`: how long the server waits, once no client process is alive and no session is connected, before shutting down as if idle
+    #[serde(rename = "no_client_grace_seconds")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub no_client_grace_seconds: Option<i32>,
 }
 
 impl ServerConfiguration {
@@ -7534,6 +7557,11 @@ impl ServerConfiguration {
             resource_sample_interval_ms: None,
             resource_include_children: None,
             log_level: None,
+            shutdown_action: None,
+            suspend_max_bytes: None,
+            suspend_expire_days: None,
+            suspend_unserializable: None,
+            no_client_grace_seconds: None,
         }
     }
 }
@@ -7572,6 +7600,33 @@ impl std::fmt::Display for ServerConfiguration {
                     .join(",")
                 }),
             // Skipping non-primitive type log_level in query parameter serialization
+            // Skipping non-primitive type shutdown_action in query parameter serialization
+            self.suspend_max_bytes.as_ref().map(|suspend_max_bytes| {
+                [
+                    "suspend_max_bytes".to_string(),
+                    suspend_max_bytes.to_string(),
+                ]
+                .join(",")
+            }),
+            self.suspend_expire_days
+                .as_ref()
+                .map(|suspend_expire_days| {
+                    [
+                        "suspend_expire_days".to_string(),
+                        suspend_expire_days.to_string(),
+                    ]
+                    .join(",")
+                }),
+            // Skipping non-primitive type suspend_unserializable in query parameter serialization
+            self.no_client_grace_seconds
+                .as_ref()
+                .map(|no_client_grace_seconds| {
+                    [
+                        "no_client_grace_seconds".to_string(),
+                        no_client_grace_seconds.to_string(),
+                    ]
+                    .join(",")
+                }),
         ];
 
         write!(
@@ -7597,6 +7652,11 @@ impl std::str::FromStr for ServerConfiguration {
             pub resource_sample_interval_ms: Vec<i32>,
             pub resource_include_children: Vec<bool>,
             pub log_level: Vec<models::ServerConfigurationLogLevel>,
+            pub shutdown_action: Vec<models::ShutdownAction>,
+            pub suspend_max_bytes: Vec<i64>,
+            pub suspend_expire_days: Vec<i32>,
+            pub suspend_unserializable: Vec<models::UnserializableAction>,
+            pub no_client_grace_seconds: Vec<i32>,
         }
 
         let mut intermediate_rep = IntermediateRep::default();
@@ -7637,6 +7697,28 @@ impl std::str::FromStr for ServerConfiguration {
                         <models::ServerConfigurationLogLevel as std::str::FromStr>::from_str(val)
                             .map_err(|x| x.to_string())?,
                     ),
+                    #[allow(clippy::redundant_clone)]
+                    "shutdown_action" => intermediate_rep.shutdown_action.push(
+                        <models::ShutdownAction as std::str::FromStr>::from_str(val)
+                            .map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "suspend_max_bytes" => intermediate_rep.suspend_max_bytes.push(
+                        <i64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "suspend_expire_days" => intermediate_rep.suspend_expire_days.push(
+                        <i32 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "suspend_unserializable" => intermediate_rep.suspend_unserializable.push(
+                        <models::UnserializableAction as std::str::FromStr>::from_str(val)
+                            .map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "no_client_grace_seconds" => intermediate_rep.no_client_grace_seconds.push(
+                        <i32 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
                     _ => {
                         return std::result::Result::Err(
                             "Unexpected key while parsing ServerConfiguration".to_string(),
@@ -7661,6 +7743,11 @@ impl std::str::FromStr for ServerConfiguration {
                 .into_iter()
                 .next(),
             log_level: intermediate_rep.log_level.into_iter().next(),
+            shutdown_action: intermediate_rep.shutdown_action.into_iter().next(),
+            suspend_max_bytes: intermediate_rep.suspend_max_bytes.into_iter().next(),
+            suspend_expire_days: intermediate_rep.suspend_expire_days.into_iter().next(),
+            suspend_unserializable: intermediate_rep.suspend_unserializable.into_iter().next(),
+            no_client_grace_seconds: intermediate_rep.no_client_grace_seconds.into_iter().next(),
         })
     }
 }
@@ -8859,6 +8946,8 @@ pub enum SessionSuspendResultStatus {
     Blocked,
     #[serde(rename = "shut_down")]
     ShutDown,
+    #[serde(rename = "cancelled")]
+    Cancelled,
 }
 
 impl std::fmt::Display for SessionSuspendResultStatus {
@@ -8868,6 +8957,7 @@ impl std::fmt::Display for SessionSuspendResultStatus {
             SessionSuspendResultStatus::Failed => write!(f, "failed"),
             SessionSuspendResultStatus::Blocked => write!(f, "blocked"),
             SessionSuspendResultStatus::ShutDown => write!(f, "shut_down"),
+            SessionSuspendResultStatus::Cancelled => write!(f, "cancelled"),
         }
     }
 }
@@ -8881,6 +8971,7 @@ impl std::str::FromStr for SessionSuspendResultStatus {
             "failed" => std::result::Result::Ok(SessionSuspendResultStatus::Failed),
             "blocked" => std::result::Result::Ok(SessionSuspendResultStatus::Blocked),
             "shut_down" => std::result::Result::Ok(SessionSuspendResultStatus::ShutDown),
+            "cancelled" => std::result::Result::Ok(SessionSuspendResultStatus::Cancelled),
             _ => std::result::Result::Err(format!("Value not valid: {s}")),
         }
     }
@@ -8969,6 +9060,329 @@ impl std::convert::TryFrom<hyper::header::HeaderValue>
                             std::result::Result::Ok(value) => std::result::Result::Ok(value),
                             std::result::Result::Err(err) => std::result::Result::Err(
                                 format!("Unable to convert header value '{hdr_value}' into SessionSuspendResultStatus - {err}"))
+                        }
+                    })
+                }).collect::<std::result::Result<std::vec::Vec<_>, String>>()?;
+
+                std::result::Result::Ok(header::IntoHeaderValue(hdr_values))
+            }
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                "Unable to parse header: {hdr_values:?} as a string - {e}"
+            )),
+        }
+    }
+}
+
+/// What the server does with running sessions when it shuts down: `exit` stops them, `suspend` suspends them (best effort; sessions that cannot be suspended are stopped)
+/// Enumeration of values.
+/// Since this enum's variants do not hold data, we can easily define them as `#[repr(C)]`
+/// which helps with FFI.
+#[allow(non_camel_case_types)]
+#[repr(C)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize, Hash,
+)]
+#[cfg_attr(feature = "conversion", derive(frunk_enum_derive::LabelledGenericEnum))]
+pub enum ShutdownAction {
+    #[serde(rename = "exit")]
+    Exit,
+    #[serde(rename = "suspend")]
+    Suspend,
+}
+
+impl std::fmt::Display for ShutdownAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            ShutdownAction::Exit => write!(f, "exit"),
+            ShutdownAction::Suspend => write!(f, "suspend"),
+        }
+    }
+}
+
+impl std::str::FromStr for ShutdownAction {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s {
+            "exit" => std::result::Result::Ok(ShutdownAction::Exit),
+            "suspend" => std::result::Result::Ok(ShutdownAction::Suspend),
+            _ => std::result::Result::Err(format!("Value not valid: {s}")),
+        }
+    }
+}
+
+// Methods for converting between header::IntoHeaderValue<ShutdownAction> and hyper::header::HeaderValue
+
+#[cfg(any(feature = "client", feature = "server"))]
+impl std::convert::TryFrom<header::IntoHeaderValue<ShutdownAction>> for hyper::header::HeaderValue {
+    type Error = String;
+
+    fn try_from(
+        hdr_value: header::IntoHeaderValue<ShutdownAction>,
+    ) -> std::result::Result<Self, Self::Error> {
+        let hdr_value = hdr_value.to_string();
+        match hyper::header::HeaderValue::from_str(&hdr_value) {
+            std::result::Result::Ok(value) => std::result::Result::Ok(value),
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                "Invalid header value for ShutdownAction - value: {hdr_value} is invalid {e}"
+            )),
+        }
+    }
+}
+
+#[cfg(any(feature = "client", feature = "server"))]
+impl std::convert::TryFrom<hyper::header::HeaderValue> for header::IntoHeaderValue<ShutdownAction> {
+    type Error = String;
+
+    fn try_from(hdr_value: hyper::header::HeaderValue) -> std::result::Result<Self, Self::Error> {
+        match hdr_value.to_str() {
+            std::result::Result::Ok(value) => {
+                match <ShutdownAction as std::str::FromStr>::from_str(value) {
+                    std::result::Result::Ok(value) => {
+                        std::result::Result::Ok(header::IntoHeaderValue(value))
+                    }
+                    std::result::Result::Err(err) => std::result::Result::Err(format!(
+                        "Unable to convert header value '{value}' into ShutdownAction - {err}"
+                    )),
+                }
+            }
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                "Unable to convert header: {hdr_value:?} to string: {e}"
+            )),
+        }
+    }
+}
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<header::IntoHeaderValue<Vec<ShutdownAction>>>
+    for hyper::header::HeaderValue
+{
+    type Error = String;
+
+    fn try_from(
+        hdr_values: header::IntoHeaderValue<Vec<ShutdownAction>>,
+    ) -> std::result::Result<Self, Self::Error> {
+        let hdr_values: Vec<String> = hdr_values
+            .0
+            .into_iter()
+            .map(|hdr_value| hdr_value.to_string())
+            .collect();
+
+        match hyper::header::HeaderValue::from_str(&hdr_values.join(", ")) {
+            std::result::Result::Ok(hdr_value) => std::result::Result::Ok(hdr_value),
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                "Unable to convert {hdr_values:?} into a header - {e}",
+            )),
+        }
+    }
+}
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<hyper::header::HeaderValue>
+    for header::IntoHeaderValue<Vec<ShutdownAction>>
+{
+    type Error = String;
+
+    fn try_from(hdr_values: hyper::header::HeaderValue) -> std::result::Result<Self, Self::Error> {
+        match hdr_values.to_str() {
+            std::result::Result::Ok(hdr_values) => {
+                let hdr_values : std::vec::Vec<ShutdownAction> = hdr_values
+                .split(',')
+                .filter_map(|hdr_value| match hdr_value.trim() {
+                    "" => std::option::Option::None,
+                    hdr_value => std::option::Option::Some({
+                        match <ShutdownAction as std::str::FromStr>::from_str(hdr_value) {
+                            std::result::Result::Ok(value) => std::result::Result::Ok(value),
+                            std::result::Result::Err(err) => std::result::Result::Err(
+                                format!("Unable to convert header value '{hdr_value}' into ShutdownAction - {err}"))
+                        }
+                    })
+                }).collect::<std::result::Result<std::vec::Vec<_>, String>>()?;
+
+                std::result::Result::Ok(header::IntoHeaderValue(hdr_values))
+            }
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                "Unable to parse header: {hdr_values:?} as a string - {e}"
+            )),
+        }
+    }
+}
+
+/// A request to shut down the server
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
+#[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
+pub struct ShutdownServer {
+    /// Suspend running sessions before exiting (best effort, reason `shutdown`); false stops them. The server's shutdown_action if omitted
+    #[serde(rename = "suspend")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suspend: Option<bool>,
+}
+
+impl ShutdownServer {
+    #[allow(clippy::new_without_default)]
+    pub fn new() -> ShutdownServer {
+        ShutdownServer { suspend: None }
+    }
+}
+
+/// Converts the ShutdownServer value to the Query Parameters representation (style=form, explode=false)
+/// specified in <https://swagger.io/docs/specification/serialization/>
+/// Should be implemented in a serde serializer
+impl std::fmt::Display for ShutdownServer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let params: Vec<Option<String>> = vec![self
+            .suspend
+            .as_ref()
+            .map(|suspend| ["suspend".to_string(), suspend.to_string()].join(","))];
+
+        write!(
+            f,
+            "{}",
+            params.into_iter().flatten().collect::<Vec<_>>().join(",")
+        )
+    }
+}
+
+/// Converts Query Parameters representation (style=form, explode=false) to a ShutdownServer value
+/// as specified in <https://swagger.io/docs/specification/serialization/>
+/// Should be implemented in a serde deserializer
+impl std::str::FromStr for ShutdownServer {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        /// An intermediate representation of the struct to use for parsing.
+        #[derive(Default)]
+        #[allow(dead_code)]
+        struct IntermediateRep {
+            pub suspend: Vec<bool>,
+        }
+
+        let mut intermediate_rep = IntermediateRep::default();
+
+        // Parse into intermediate representation
+        let mut string_iter = s.split(',');
+        let mut key_result = string_iter.next();
+
+        while key_result.is_some() {
+            let val = match string_iter.next() {
+                Some(x) => x,
+                None => {
+                    return std::result::Result::Err(
+                        "Missing value while parsing ShutdownServer".to_string(),
+                    )
+                }
+            };
+
+            if let Some(key) = key_result {
+                #[allow(clippy::match_single_binding)]
+                match key {
+                    #[allow(clippy::redundant_clone)]
+                    "suspend" => intermediate_rep.suspend.push(
+                        <bool as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    _ => {
+                        return std::result::Result::Err(
+                            "Unexpected key while parsing ShutdownServer".to_string(),
+                        )
+                    }
+                }
+            }
+
+            // Get the next key
+            key_result = string_iter.next();
+        }
+
+        // Use the intermediate representation to return the struct
+        std::result::Result::Ok(ShutdownServer {
+            suspend: intermediate_rep.suspend.into_iter().next(),
+        })
+    }
+}
+
+// Methods for converting between header::IntoHeaderValue<ShutdownServer> and hyper::header::HeaderValue
+
+#[cfg(any(feature = "client", feature = "server"))]
+impl std::convert::TryFrom<header::IntoHeaderValue<ShutdownServer>> for hyper::header::HeaderValue {
+    type Error = String;
+
+    fn try_from(
+        hdr_value: header::IntoHeaderValue<ShutdownServer>,
+    ) -> std::result::Result<Self, Self::Error> {
+        let hdr_value = hdr_value.to_string();
+        match hyper::header::HeaderValue::from_str(&hdr_value) {
+            std::result::Result::Ok(value) => std::result::Result::Ok(value),
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                "Invalid header value for ShutdownServer - value: {hdr_value} is invalid {e}"
+            )),
+        }
+    }
+}
+
+#[cfg(any(feature = "client", feature = "server"))]
+impl std::convert::TryFrom<hyper::header::HeaderValue> for header::IntoHeaderValue<ShutdownServer> {
+    type Error = String;
+
+    fn try_from(hdr_value: hyper::header::HeaderValue) -> std::result::Result<Self, Self::Error> {
+        match hdr_value.to_str() {
+            std::result::Result::Ok(value) => {
+                match <ShutdownServer as std::str::FromStr>::from_str(value) {
+                    std::result::Result::Ok(value) => {
+                        std::result::Result::Ok(header::IntoHeaderValue(value))
+                    }
+                    std::result::Result::Err(err) => std::result::Result::Err(format!(
+                        "Unable to convert header value '{value}' into ShutdownServer - {err}"
+                    )),
+                }
+            }
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                "Unable to convert header: {hdr_value:?} to string: {e}"
+            )),
+        }
+    }
+}
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<header::IntoHeaderValue<Vec<ShutdownServer>>>
+    for hyper::header::HeaderValue
+{
+    type Error = String;
+
+    fn try_from(
+        hdr_values: header::IntoHeaderValue<Vec<ShutdownServer>>,
+    ) -> std::result::Result<Self, Self::Error> {
+        let hdr_values: Vec<String> = hdr_values
+            .0
+            .into_iter()
+            .map(|hdr_value| hdr_value.to_string())
+            .collect();
+
+        match hyper::header::HeaderValue::from_str(&hdr_values.join(", ")) {
+            std::result::Result::Ok(hdr_value) => std::result::Result::Ok(hdr_value),
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                "Unable to convert {hdr_values:?} into a header - {e}",
+            )),
+        }
+    }
+}
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<hyper::header::HeaderValue>
+    for header::IntoHeaderValue<Vec<ShutdownServer>>
+{
+    type Error = String;
+
+    fn try_from(hdr_values: hyper::header::HeaderValue) -> std::result::Result<Self, Self::Error> {
+        match hdr_values.to_str() {
+            std::result::Result::Ok(hdr_values) => {
+                let hdr_values : std::vec::Vec<ShutdownServer> = hdr_values
+                .split(',')
+                .filter_map(|hdr_value| match hdr_value.trim() {
+                    "" => std::option::Option::None,
+                    hdr_value => std::option::Option::Some({
+                        match <ShutdownServer as std::str::FromStr>::from_str(hdr_value) {
+                            std::result::Result::Ok(value) => std::result::Result::Ok(value),
+                            std::result::Result::Err(err) => std::result::Result::Err(
+                                format!("Unable to convert header value '{hdr_value}' into ShutdownServer - {err}"))
                         }
                     })
                 }).collect::<std::result::Result<std::vec::Vec<_>, String>>()?;
@@ -9744,7 +10158,7 @@ pub struct SuspendAll {
     #[serde(rename = "reason")]
     pub reason: models::SuspendReason,
 
-    /// In best_effort mode, shut down sessions that cannot be suspended
+    /// Exit the server afterwards. In best_effort mode, sessions that could not be suspended are shut down and the server exits; in strict mode the server exits only if every session was suspended. A client attaching to a session being suspended for idle, shutdown or host cancels the operation and the exit
     #[serde(rename = "shutdown")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shutdown: Option<bool>,
@@ -10116,12 +10530,26 @@ impl std::convert::TryFrom<hyper::header::HeaderValue>
 pub struct SuspendAllResult {
     #[serde(rename = "results")]
     pub results: Vec<models::SessionSuspendResult>,
+
+    /// A client attached during the operation, which cancelled the remaining suspends (and the exit)
+    #[serde(rename = "cancelled")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cancelled: Option<bool>,
+
+    /// The server is exiting
+    #[serde(rename = "exiting")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exiting: Option<bool>,
 }
 
 impl SuspendAllResult {
     #[allow(clippy::new_without_default)]
     pub fn new(results: Vec<models::SessionSuspendResult>) -> SuspendAllResult {
-        SuspendAllResult { results }
+        SuspendAllResult {
+            results,
+            cancelled: None,
+            exiting: None,
+        }
     }
 }
 
@@ -10132,6 +10560,12 @@ impl std::fmt::Display for SuspendAllResult {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let params: Vec<Option<String>> = vec![
             // Skipping non-primitive type results in query parameter serialization
+            self.cancelled
+                .as_ref()
+                .map(|cancelled| ["cancelled".to_string(), cancelled.to_string()].join(",")),
+            self.exiting
+                .as_ref()
+                .map(|exiting| ["exiting".to_string(), exiting.to_string()].join(",")),
         ];
 
         write!(
@@ -10154,6 +10588,8 @@ impl std::str::FromStr for SuspendAllResult {
         #[allow(dead_code)]
         struct IntermediateRep {
             pub results: Vec<Vec<models::SessionSuspendResult>>,
+            pub cancelled: Vec<bool>,
+            pub exiting: Vec<bool>,
         }
 
         let mut intermediate_rep = IntermediateRep::default();
@@ -10179,6 +10615,14 @@ impl std::str::FromStr for SuspendAllResult {
                         "Parsing a container in this style is not supported in SuspendAllResult"
                             .to_string(),
                     ),
+                    #[allow(clippy::redundant_clone)]
+                    "cancelled" => intermediate_rep.cancelled.push(
+                        <bool as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "exiting" => intermediate_rep.exiting.push(
+                        <bool as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
                     _ => {
                         return std::result::Result::Err(
                             "Unexpected key while parsing SuspendAllResult".to_string(),
@@ -10198,6 +10642,8 @@ impl std::str::FromStr for SuspendAllResult {
                 .into_iter()
                 .next()
                 .ok_or_else(|| "results missing in SuspendAllResult".to_string())?,
+            cancelled: intermediate_rep.cancelled.into_iter().next(),
+            exiting: intermediate_rep.exiting.into_iter().next(),
         })
     }
 }

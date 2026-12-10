@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -152,7 +153,7 @@ pub struct SuspendStore {
     server_id: String,
     host: String,
     pub instance_id: Option<String>,
-    pub max_bytes: u64,
+    max_bytes: AtomicU64,
     /// Heartbeat tasks for the locks this supervisor holds.
     held: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
     /// Serializes read-modify-write of records within this process.
@@ -175,7 +176,7 @@ impl SuspendStore {
             server_id,
             host: hostname(),
             instance_id,
-            max_bytes,
+            max_bytes: AtomicU64::new(max_bytes),
             held: Mutex::new(HashMap::new()),
             records: Mutex::new(()),
         };
@@ -549,12 +550,20 @@ impl SuspendStore {
             .sum()
     }
 
+    pub fn max_bytes(&self) -> u64 {
+        self.max_bytes.load(Ordering::Relaxed)
+    }
+
+    pub fn set_max_bytes(&self, max_bytes: u64) {
+        self.max_bytes.store(max_bytes, Ordering::Relaxed);
+    }
+
     pub fn status(&self) -> models::SuspendStore {
         let records = self.list();
         models::SuspendStore {
             path: self.root.to_string_lossy().to_string(),
             used_bytes: self.used_bytes() as i64,
-            max_bytes: self.max_bytes as i64,
+            max_bytes: self.max_bytes() as i64,
             free_disk_bytes: free_disk_bytes(&self.root) as i64,
             session_count: records.len() as i32,
         }

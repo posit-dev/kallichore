@@ -235,6 +235,11 @@ struct Args {
     /// session ID), recorded with the sessions it suspends.
     #[arg(long)]
     instance_id: Option<String>,
+
+    /// What to do with running sessions when the server shuts down: `exit`
+    /// stops them, `suspend` suspends them (needs --suspend-dir).
+    #[arg(long, default_value = "exit")]
+    shutdown_action: kallichore_api::models::ShutdownAction,
 }
 
 #[derive(Subcommand, Debug)]
@@ -527,6 +532,13 @@ async fn main() {
                 suspend::init(store);
             }
             Err(e) => log::error!("Suspend disabled: cannot use {}: {}", dir.display(), e),
+        }
+    }
+    if args.shutdown_action == kallichore_api::models::ShutdownAction::Suspend {
+        if suspend::store().is_some() {
+            suspend::policy::update_settings(|s| s.shutdown_action = args.shutdown_action);
+        } else {
+            log::warn!("--shutdown-action suspend ignored: suspend is not enabled");
         }
     }
 

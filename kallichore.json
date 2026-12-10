@@ -675,6 +675,16 @@
           "401": {
             "$ref": "#/components/responses/UnauthorizedError"
           }
+        },
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/shutdownServer"
+              }
+            }
+          }
         }
       }
     },
@@ -2055,6 +2065,25 @@
               "warn",
               "error"
             ]
+          },
+          "shutdown_action": {
+            "$ref": "#/components/schemas/shutdownAction"
+          },
+          "suspend_max_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The most bytes the suspend store may hold"
+          },
+          "suspend_expire_days": {
+            "type": "integer",
+            "description": "Days after which suspended sessions are deleted; 0 means never"
+          },
+          "suspend_unserializable": {
+            "$ref": "#/components/schemas/unserializableAction"
+          },
+          "no_client_grace_seconds": {
+            "type": "integer",
+            "description": "With shutdown_action `suspend`: how long the server waits, once no client process is alive and no session is connected, before shutting down as if idle"
           }
         }
       },
@@ -2576,7 +2605,7 @@
           },
           "shutdown": {
             "type": "boolean",
-            "description": "In best_effort mode, shut down sessions that cannot be suspended"
+            "description": "Exit the server afterwards. In best_effort mode, sessions that could not be suspended are shut down and the server exits; in strict mode the server exits only if every session was suspended. A client attaching to a session being suspended for idle, shutdown or host cancels the operation and the exit"
           }
         },
         "required": [
@@ -2596,7 +2625,8 @@
               "suspended",
               "failed",
               "blocked",
-              "shut_down"
+              "shut_down",
+              "cancelled"
             ]
           },
           "blockers": {
@@ -2622,6 +2652,14 @@
             "items": {
               "$ref": "#/components/schemas/sessionSuspendResult"
             }
+          },
+          "cancelled": {
+            "type": "boolean",
+            "description": "A client attached during the operation, which cancelled the remaining suspends (and the exit)"
+          },
+          "exiting": {
+            "type": "boolean",
+            "description": "The server is exiting"
           }
         },
         "required": [
@@ -2658,6 +2696,24 @@
           "free_disk_bytes",
           "session_count"
         ]
+      },
+      "shutdownAction": {
+        "type": "string",
+        "description": "What the server does with running sessions when it shuts down: `exit` stops them, `suspend` suspends them (best effort; sessions that cannot be suspended are stopped)",
+        "enum": [
+          "exit",
+          "suspend"
+        ]
+      },
+      "shutdownServer": {
+        "type": "object",
+        "description": "A request to shut down the server",
+        "properties": {
+          "suspend": {
+            "type": "boolean",
+            "description": "Suspend running sessions before exiting (best effort, reason `shutdown`); false stops them. The server's shutdown_action if omitted"
+          }
+        }
       }
     },
     "responses": {

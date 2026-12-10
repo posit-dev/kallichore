@@ -1194,7 +1194,11 @@ where
     }
 
     #[allow(clippy::vec_init_then_push)]
-    async fn shutdown_server(&self, context: &C) -> Result<ShutdownServerResponse, ApiError> {
+    async fn shutdown_server(
+        &self,
+        param_shutdown_server: Option<models::ShutdownServer>,
+        context: &C,
+    ) -> Result<ShutdownServerResponse, ApiError> {
         let mut client_service = self.client_service.clone();
         #[allow(clippy::uninlined_format_args)]
         let mut uri = format!("{}/shutdown", self.base_path);
@@ -1222,6 +1226,19 @@ where
             Ok(req) => req,
             Err(e) => return Err(ApiError(format!("Unable to create request: {e}"))),
         };
+
+        // Consumes basic body
+        // Body parameter
+        if let Some(param_shutdown_server) = param_shutdown_server {
+            let body = serde_json::to_string(&param_shutdown_server)
+                .expect("impossible to fail to serialize");
+            *request.body_mut() = body_from_string(body);
+        }
+
+        let header = "application/json";
+        request
+            .headers_mut()
+            .insert(CONTENT_TYPE, HeaderValue::from_static(header));
 
         let header = HeaderValue::from_str(Has::<XSpanIdString>::get(context).0.as_str());
         request.headers_mut().insert(

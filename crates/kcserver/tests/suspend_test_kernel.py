@@ -17,6 +17,7 @@ Environment variables make it misbehave on purpose:
 
 - SUSPEND_TEST_SAVE_DELAY: seconds to wait after saving each object.
 - SUSPEND_TEST_HANG: "1" to accept `start` but never begin saving.
+- SUSPEND_TEST_FAIL_ONCE: "1" to fail the first save.
 - SUSPEND_TEST_DIE_ON_SAVE: "1" to exit after saving the first object.
 - SUSPEND_TEST_ESTIMATE: the `estimate_bytes` to report.
 - SUSPEND_TEST_LOAD_DELAY: seconds to wait before loading each object.
@@ -128,6 +129,11 @@ class SuspendTestKernel(IPythonKernel):
             for entry in os.listdir(path):
                 full = os.path.join(path, entry)
                 shutil.rmtree(full) if os.path.isdir(full) else os.remove(full)
+
+        if ENV("SUSPEND_TEST_FAIL_ONCE") == "1" and not getattr(self, "failed_once", False):
+            self.failed_once = True
+            complete("error", error="failing once on purpose")
+            return
 
         if ENV("SUSPEND_TEST_HANG") == "1":
             while not self.cancel:

@@ -409,7 +409,11 @@ pub trait Api<C: Send + Sync> {
     ) -> Result<SetServerConfigurationResponse, ApiError>;
 
     /// Shut down all sessions and the server itself
-    async fn shutdown_server(&self, context: &C) -> Result<ShutdownServerResponse, ApiError>;
+    async fn shutdown_server(
+        &self,
+        shutdown_server: Option<models::ShutdownServer>,
+        context: &C,
+    ) -> Result<ShutdownServerResponse, ApiError>;
 
     /// Suspend several sessions
     async fn suspend_all(
@@ -594,7 +598,10 @@ pub trait ApiNoContext<C: Send + Sync> {
     ) -> Result<SetServerConfigurationResponse, ApiError>;
 
     /// Shut down all sessions and the server itself
-    async fn shutdown_server(&self) -> Result<ShutdownServerResponse, ApiError>;
+    async fn shutdown_server(
+        &self,
+        shutdown_server: Option<models::ShutdownServer>,
+    ) -> Result<ShutdownServerResponse, ApiError>;
 
     /// Suspend several sessions
     async fn suspend_all(
@@ -788,9 +795,12 @@ impl<T: Api<C> + Send + Sync, C: Clone + Send + Sync> ApiNoContext<C> for Contex
     }
 
     /// Shut down all sessions and the server itself
-    async fn shutdown_server(&self) -> Result<ShutdownServerResponse, ApiError> {
+    async fn shutdown_server(
+        &self,
+        shutdown_server: Option<models::ShutdownServer>,
+    ) -> Result<ShutdownServerResponse, ApiError> {
         let context = self.context().clone();
-        self.api().shutdown_server(&context).await
+        self.api().shutdown_server(shutdown_server, &context).await
     }
 
     /// Suspend several sessions

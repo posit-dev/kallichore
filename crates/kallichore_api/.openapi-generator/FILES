@@ -41,6 +41,8 @@ docs/SessionList.md
 docs/SessionMode.md
 docs/SessionSuspendResult.md
 docs/SessionSuspendResultStatus.md
+docs/ShutdownAction.md
+docs/ShutdownServer.md
 docs/SkippedObject.md
 docs/StartupEnvironment.md
 docs/StartupError.md

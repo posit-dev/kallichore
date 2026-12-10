@@ -14,7 +14,7 @@ To see how to make this your own, look here:
 [README]((https://openapi-generator.tech))
 
 - API version: 1.0.0
-- Build date: 2026-12-09T15:35:21.179862-08:00[America/Los_Angeles]
+- Build date: 2026-12-10T11:27:24.224429-08:00[America/Los_Angeles]
 - Generator version: 7.17.0
 
 For more information, please visit [https://posit.co](https://posit.co)
@@ -210,6 +210,8 @@ Method | HTTP request | Description
  - [SessionMode](docs/SessionMode.md)
  - [SessionSuspendResult](docs/SessionSuspendResult.md)
  - [SessionSuspendResultStatus](docs/SessionSuspendResultStatus.md)
+ - [ShutdownAction](docs/ShutdownAction.md)
+ - [ShutdownServer](docs/ShutdownServer.md)
  - [SkippedObject](docs/SkippedObject.md)
  - [StartupEnvironment](docs/StartupEnvironment.md)
  - [StartupError](docs/StartupError.md)

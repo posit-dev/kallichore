@@ -218,7 +218,7 @@ fn main() {
         },
         */
         Some("ShutdownServer") => {
-            let result = rt.block_on(client.shutdown_server());
+            let result = rt.block_on(client.shutdown_server(None));
             info!(
                 "{:?} (X-Span-ID: {:?})",
                 result,

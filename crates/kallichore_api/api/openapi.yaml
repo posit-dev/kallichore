@@ -427,6 +427,12 @@ paths:
     post:
       operationId: shutdown-server
       parameters: []
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/shutdownServer"
+        required: false
       responses:
         "200":
           content:
@@ -1839,10 +1845,15 @@ components:
       type: object
     serverConfiguration:
       example:
+        suspend_unserializable: skip
         resource_sample_interval_ms: 6
+        no_client_grace_seconds: 5
+        shutdown_action: exit
+        suspend_max_bytes: 1
         resource_include_children: true
         log_level: trace
         idle_shutdown_hours: 0
+        suspend_expire_days: 5
       properties:
         idle_shutdown_hours:
           description: The number of hours the server will wait before shutting down
@@ -1859,6 +1870,22 @@ components:
           type: boolean
         log_level:
           $ref: "#/components/schemas/serverConfiguration_log_level"
+        shutdown_action:
+          $ref: "#/components/schemas/shutdownAction"
+        suspend_max_bytes:
+          description: The most bytes the suspend store may hold
+          format: int64
+          type: integer
+        suspend_expire_days:
+          description: Days after which suspended sessions are deleted; 0 means never
+          type: integer
+        suspend_unserializable:
+          $ref: "#/components/schemas/unserializableAction"
+        no_client_grace_seconds:
+          description: "With shutdown_action `suspend`: how long the server waits,\
+            \ once no client process is alive and no session is connected, before\
+            \ shutting down as if idle"
+          type: integer
       type: object
     mcpWorkspaceRegistration:
       properties:
@@ -2389,7 +2416,11 @@ components:
         reason:
           $ref: "#/components/schemas/suspendReason"
         shutdown:
-          description: "In best_effort mode, shut down sessions that cannot be suspended"
+          description: "Exit the server afterwards. In best_effort mode, sessions\
+            \ that could not be suspended are shut down and the server exits; in strict\
+            \ mode the server exits only if every session was suspended. A client\
+            \ attaching to a session being suspended for idle, shutdown or host cancels\
+            \ the operation and the exit"
           type: boolean
       required:
       - mode
@@ -2428,6 +2459,8 @@ components:
       type: object
     suspendAllResult:
       example:
+        cancelled: true
+        exiting: true
         results:
         - session_id: session_id
           blockers:
@@ -2462,6 +2495,13 @@ components:
           items:
             $ref: "#/components/schemas/sessionSuspendResult"
           type: array
+        cancelled:
+          description: "A client attached during the operation, which cancelled the\
+            \ remaining suspends (and the exit)"
+          type: boolean
+        exiting:
+          description: The server is exiting
+          type: boolean
       required:
       - results
       type: object
@@ -2493,6 +2533,22 @@ components:
       - path
       - session_count
       - used_bytes
+      type: object
+    shutdownAction:
+      description: "What the server does with running sessions when it shuts down:\
+        \ `exit` stops them, `suspend` suspends them (best effort; sessions that cannot\
+        \ be suspended are stopped)"
+      enum:
+      - exit
+      - suspend
+      type: string
+    shutdownServer:
+      description: A request to shut down the server
+      properties:
+        suspend:
+          description: "Suspend running sessions before exiting (best effort, reason\
+            \ `shutdown`); false stops them. The server's shutdown_action if omitted"
+          type: boolean
       type: object
     new_session_200_response:
       example:
@@ -2566,6 +2622,7 @@ components:
       - failed
       - blocked
       - shut_down
+      - cancelled
       type: string
   securitySchemes:
     bearerAuth:

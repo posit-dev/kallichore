@@ -27,9 +27,10 @@ use kallichore_api::models::{
     UnserializableAction, VarAction, VarActionType,
 };
 use kallichore_api::{
-    ApiNoContext, ExecuteCodeResponse, GetSessionResponse, ListSessionsResponse,
-    RestoreSessionResponse, ResumeSessionResponse, StartSessionResponse, SuspendAllResponse,
-    SuspendSessionResponse,
+    ApiNoContext, ExecuteCodeResponse, GetServerConfigurationResponse, GetSessionResponse,
+    ListSessionsResponse, RestoreSessionResponse, ResumeSessionResponse,
+    SetServerConfigurationResponse, ShutdownServerResponse, StartSessionResponse,
+    SuspendAllResponse, SuspendSessionResponse,
 };
 use kcshared::jupyter_message::{JupyterChannel, JupyterMessage, JupyterMessageHeader};
 use kcshared::websocket_message::WebsocketMessage;
@@ -489,13 +490,20 @@ async fn test_suspend_disabled_without_store() {
         SuspendSessionResponse::InvalidRequest(e) => assert_eq!(e.code, "suspend_disabled"),
         other => panic!("{:?}", other),
     }
+    let req = models::ShutdownServer {
+        suspend: Some(true),
+    };
+    match client.shutdown_server(Some(req)).await.unwrap() {
+        ShutdownServerResponse::ShutdownFailed(e) => assert_eq!(e.code, "suspend_disabled"),
+        other => panic!("{:?}", other),
+    }
 }
 
 #[tokio::test]
 async fn test_suspend_all_strict_and_best_effort() {
     let Some(python) = python().await else { return };
     let (_tmp, store) = store_dir();
-    let server = server(&store, &[]).await;
+    let mut server = server(&store, &[]).await;
     let client = server.create_client().await;
     let able = start_test_kernel(&client, &python, &[]).await;
     let plain = start(
@@ -518,10 +526,21 @@ async fn test_suspend_all_strict_and_best_effort() {
     }
     assert_eq!(session(&client, &able).await.status, Status::Idle);
 
-    req.mode = SuspendAllMode::BestEffort;
+    // Strict with shutdown: refused, and the server stays up
     req.shutdown = Some(true);
+    match client.suspend_all(req.clone()).await.unwrap() {
+        SuspendAllResponse::Refused(result) => assert_eq!(result.exiting, Some(false)),
+        other => panic!("strict: {:?}", other),
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(server.is_running());
+
+    // Best effort with shutdown: suspend what can be, stop the rest, exit
+    let plain_pid = session(&client, &plain).await.process_id.unwrap();
+    req.mode = SuspendAllMode::BestEffort;
     match client.suspend_all(req).await.unwrap() {
         SuspendAllResponse::Results(result) => {
+            assert_eq!(result.exiting, Some(true));
             for r in result.results {
                 let expected = if r.session_id == able {
                     SessionSuspendResultStatus::Suspended
@@ -533,8 +552,293 @@ async fn test_suspend_all_strict_and_best_effort() {
         }
         other => panic!("best effort: {:?}", other),
     }
-    assert_eq!(session(&client, &able).await.status, Status::Suspended);
-    wait_for(&client, &plain, "exited", |s| s.status == Status::Exited).await;
+    wait_exit(&mut server).await;
+    assert!(!alive(plain_pid));
+    assert_eq!(record(&store, &able)["state"], "suspended");
+
+    // Strict with shutdown and nothing blocking: exit
+    let mut server = self::server(&store, &[]).await;
+    let client = server.create_client().await;
+    let id = start_test_kernel(&client, &python, &[]).await;
+    let mut req = SuspendAll::new(SuspendAllMode::Strict, SuspendReason::Host);
+    req.shutdown = Some(true);
+    match client.suspend_all(req).await.unwrap() {
+        SuspendAllResponse::Results(result) => {
+            assert_eq!(result.exiting, Some(true));
+            assert_eq!(
+                result.results[0].status,
+                SessionSuspendResultStatus::Suspended
+            );
+        }
+        other => panic!("strict: {:?}", other),
+    }
+    wait_exit(&mut server).await;
+    assert_eq!(record(&store, &id)["reason"], "host");
+}
+
+/// Wait for the server process to exit by itself.
+async fn wait_exit(server: &mut TestServer) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while server.is_running() {
+        assert!(Instant::now() < deadline, "server did not exit");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+fn alive(pid: i32) -> bool {
+    // SAFETY: kill(2) with signal 0 only checks the pid.
+    #[allow(unsafe_code)]
+    unsafe {
+        libc::kill(pid, 0) == 0
+    }
+}
+
+fn record(store: &Path, id: &str) -> serde_json::Value {
+    let text = std::fs::read_to_string(session_dir(store, id).join("session.json")).unwrap();
+    serde_json::from_str(&text).unwrap()
+}
+
+/// A server with suspend on shutdown and one suspendable session with data.
+async fn shutdown_fixture(
+    python: &str,
+    store: &Path,
+    env: &[(&str, &str)],
+) -> (TestServer, Client, String, i32) {
+    let server = server(store, &["--shutdown-action", "suspend"]).await;
+    let client = server.create_client().await;
+    let id = start_test_kernel(&client, python, env).await;
+    execute(&client, &id, "a = 1\nb = 2").await;
+    let pid = session(&client, &id).await.process_id.unwrap();
+    (server, client, id, pid)
+}
+
+async fn set_grace(client: &Client, seconds: i32) {
+    let mut config = models::ServerConfiguration::new();
+    config.no_client_grace_seconds = Some(seconds);
+    match client.set_server_configuration(config).await.unwrap() {
+        SetServerConfigurationResponse::ConfigurationUpdated(_) => {}
+        other => panic!("configure: {:?}", other),
+    }
+}
+
+#[tokio::test]
+async fn test_shutdown_during_strict_suspend_all() {
+    let Some(python) = python().await else { return };
+    let (_tmp, store) = store_dir();
+    let mut server = server(&store, &[]).await;
+    let client = server.create_client().await;
+    let slow = start_test_kernel(&client, &python, &[("SUSPEND_TEST_SAVE_DELAY", "2")]).await;
+    execute(&client, &slow, "a = 1\nb = 2").await;
+    let flaky = start_test_kernel(&client, &python, &[("SUSPEND_TEST_FAIL_ONCE", "1")]).await;
+    execute(&client, &flaky, "c = 3").await;
+
+    let other = server.create_client().await;
+    let call = tokio::spawn(async move {
+        let req = SuspendAll::new(SuspendAllMode::Strict, SuspendReason::Host);
+        other.suspend_all(req).await.unwrap()
+    });
+    wait_for(&client, &slow, "suspending", |s| {
+        s.status == Status::Suspending
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(session(&client, &flaky).await.status, Status::Idle);
+
+    // The shutdown joins; the failed session gets a best-effort pass
+    // SAFETY: plain kill(2) on a pid we own.
+    #[allow(unsafe_code)]
+    unsafe {
+        libc::kill(server.pid() as i32, libc::SIGTERM);
+    }
+    match call.await.unwrap() {
+        SuspendAllResponse::Results(result) => {
+            assert_eq!(result.exiting, Some(true));
+            for r in result.results {
+                assert_eq!(r.status, SessionSuspendResultStatus::Suspended, "{:?}", r);
+            }
+        }
+        other => panic!("{:?}", other),
+    }
+    wait_exit(&mut server).await;
+    for id in [&slow, &flaky] {
+        let r = record(&store, id);
+        assert_eq!(
+            (r["state"].as_str(), r["reason"].as_str()),
+            (Some("suspended"), Some("host"))
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_shutdown_request_suspends() {
+    let Some(python) = python().await else { return };
+    let (_tmp, store) = store_dir();
+    let server = server(&store, &[]).await;
+    let client = server.create_client().await;
+    let config = match client.get_server_configuration().await.unwrap() {
+        GetServerConfigurationResponse::TheCurrentServerConfiguration(c) => c,
+        other => panic!("{:?}", other),
+    };
+    assert_eq!(config.shutdown_action, Some(models::ShutdownAction::Exit));
+    assert_eq!(
+        config.suspend_unserializable,
+        Some(UnserializableAction::Skip)
+    );
+    assert_eq!(config.no_client_grace_seconds, Some(30));
+    let mut server = server;
+    let id = start_test_kernel(&client, &python, &[]).await;
+    execute(&client, &id, "a = 41").await;
+    let plain = start(
+        &client,
+        create_test_session(format!("plain-{}", Uuid::new_v4()), &python),
+    )
+    .await;
+    let plain_pid = session(&client, &plain).await.process_id.unwrap();
+
+    // The shutdown action is `exit`; the request overrides it
+    let req = models::ShutdownServer {
+        suspend: Some(true),
+    };
+    match client.shutdown_server(Some(req)).await.unwrap() {
+        ShutdownServerResponse::ShuttingDown(_) => {}
+        other => panic!("{:?}", other),
+    }
+    wait_exit(&mut server).await;
+    assert!(!alive(plain_pid));
+    let r = record(&store, &id);
+    assert_eq!(
+        (r["state"].as_str(), r["reason"].as_str()),
+        (Some("suspended"), Some("shutdown"))
+    );
+
+    let server = self::server(&store, &[]).await;
+    let client = server.create_client().await;
+    resume(&client, &id, None).await;
+    assert_eq!(execute(&client, &id, "print(a + 1)").await.trim(), "42");
+}
+
+#[tokio::test]
+async fn test_sigterm_suspends() {
+    let Some(python) = python().await else { return };
+    let (_tmp, store) = store_dir();
+    let (mut server, _client, id, pid) = shutdown_fixture(&python, &store, &[]).await;
+    // SAFETY: plain kill(2) on a pid we own.
+    #[allow(unsafe_code)]
+    unsafe {
+        libc::kill(server.pid() as i32, libc::SIGTERM);
+    }
+    wait_exit(&mut server).await;
+    assert!(!alive(pid));
+    let r = record(&store, &id);
+    assert_eq!(
+        (r["state"].as_str(), r["reason"].as_str()),
+        (Some("suspended"), Some("shutdown"))
+    );
+}
+
+#[tokio::test]
+async fn test_idle_shutdown_suspends() {
+    let Some(python) = python().await else { return };
+    let (_tmp, store) = store_dir();
+    let mut server = server(
+        &store,
+        &["--shutdown-action", "suspend", "--idle-shutdown-hours", "0"],
+    )
+    .await;
+    let client = server.create_client().await;
+    set_grace(&client, 3600).await;
+    let id = start_test_kernel(&client, &python, &[]).await;
+    execute(&client, &id, "a = 1").await;
+    // Zero hours means a 30 second idle check
+    wait_exit(&mut server).await;
+    let r = record(&store, &id);
+    assert_eq!(
+        (r["state"].as_str(), r["reason"].as_str()),
+        (Some("suspended"), Some("idle"))
+    );
+}
+
+#[tokio::test]
+async fn test_no_client_grace() {
+    let Some(python) = python().await else { return };
+    let (_tmp, store) = store_dir();
+    let (mut server, client, id, _) = shutdown_fixture(&python, &store, &[]).await;
+    let url = format!("ws://localhost:{}/sessions/{}/channels", server.port(), id);
+    let ws = CommunicationChannel::create_websocket(&url).await.unwrap();
+    set_grace(&client, 2).await;
+
+    // A connected client keeps the server up
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert!(server.is_running());
+    assert_eq!(session(&client, &id).await.status, Status::Idle);
+
+    drop(ws);
+    wait_exit(&mut server).await;
+    let r = record(&store, &id);
+    assert_eq!(
+        (r["state"].as_str(), r["reason"].as_str()),
+        (Some("suspended"), Some("shutdown"))
+    );
+}
+
+#[tokio::test]
+async fn test_cancel_on_attach() {
+    let Some(python) = python().await else { return };
+    let (_tmp, store) = store_dir();
+    let (mut server, client, id, _) =
+        shutdown_fixture(&python, &store, &[("SUSPEND_TEST_SAVE_DELAY", "2")]).await;
+    let url = format!("ws://localhost:{}/sessions/{}/channels", server.port(), id);
+
+    // POST /shutdown with the configured action (suspend)
+    match client.shutdown_server(None).await.unwrap() {
+        ShutdownServerResponse::ShuttingDown(_) => {}
+        other => panic!("{:?}", other),
+    }
+    wait_for(&client, &id, "suspending", |s| {
+        s.status == Status::Suspending
+    })
+    .await;
+    let ws = CommunicationChannel::create_websocket(&url).await.unwrap();
+    wait_for(&client, &id, "idle", |s| s.status == Status::Idle).await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(
+        server.is_running(),
+        "server exited after a cancelled shutdown"
+    );
+    assert!(!session_dir(&store, &id).exists());
+    assert_eq!(execute(&client, &id, "print(a + b)").await.trim(), "3");
+    drop(ws);
+
+    // A Workbench-style strict suspend-all with shutdown
+    let other = server.create_client().await;
+    let mut req = SuspendAll::new(SuspendAllMode::Strict, SuspendReason::Host);
+    req.shutdown = Some(true);
+    let call = tokio::spawn(async move { other.suspend_all(req).await.unwrap() });
+    wait_for(&client, &id, "suspending", |s| {
+        s.status == Status::Suspending
+    })
+    .await;
+    let _ws = CommunicationChannel::create_websocket(&url).await.unwrap();
+    match call.await.unwrap() {
+        SuspendAllResponse::Results(result) => {
+            assert_eq!(result.cancelled, Some(true));
+            assert_eq!(result.exiting, Some(false));
+            assert_eq!(
+                result.results[0].status,
+                SessionSuspendResultStatus::Cancelled
+            );
+        }
+        other => panic!("{:?}", other),
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(server.is_running());
+    assert_eq!(session(&client, &id).await.status, Status::Idle);
+
+    // A user suspend is not cancelled by attaching
+    drop(_ws);
+    suspend(&client, &id).await;
+    let _ws = CommunicationChannel::create_websocket(&url).await.unwrap();
+    assert_eq!(session(&client, &id).await.status, Status::Suspended);
 }
 
 fn execute_msg(code: &str) -> WebsocketMessage {

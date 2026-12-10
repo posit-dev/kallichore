@@ -103,7 +103,10 @@ enum Operation {
         server_configuration: models::ServerConfiguration,
     },
     /// Shut down all sessions and the server itself
-    ShutdownServer {},
+    ShutdownServer {
+        #[clap(value_parser = parse_json::<models::ShutdownServer>)]
+        shutdown_server: Option<models::ShutdownServer>,
+    },
     /// Suspend several sessions
     SuspendAll {
         #[clap(value_parser = parse_json::<models::SuspendAll>)]
@@ -369,10 +372,10 @@ async fn main() -> Result<()> {
                 SetServerConfigurationResponse::Unauthorized => "Unauthorized\n".to_string(),
             }
         }
-        Operation::ShutdownServer {} => {
+        Operation::ShutdownServer { shutdown_server } => {
             info!("Performing a ShutdownServer request");
 
-            let result = client.shutdown_server().await?;
+            let result = client.shutdown_server(shutdown_server).await?;
             debug!("Result: {:?}", result);
 
             match result {

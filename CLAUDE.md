@@ -325,11 +325,15 @@ server sharing the directory. Without it every suspend endpoint returns `suspend
 - The kernel protocol is `doc/suspend-protocol.md`; the on-disk store is `doc/suspend-store.md`.
 - Code is in `crates/kcserver/src/suspend/`: `store.rs` (records, locks, quota, crash
   recovery), `session.rs` (suspending one session), `restore.rs` (resume and restore),
-  `policy.rs` (suspend-all, strict and best effort). Control requests and their IOPub
+  `policy.rs` (suspend-all, strict and best effort; shutdown and cancel on attach). Control requests and their IOPub
   replies go through `kernel_session/control.rs`.
 - IOPub `status` parented to a control request never changes session status, and while a
   session is `suspending` websocket executions are held and answered with
   `SessionSuspended` if the suspend succeeds.
 - Kernels are started with SIGTERM ignored when suspend is enabled, so a signal sent to
   every process (as Kubernetes does) reaches only the supervisor.
+- `--shutdown-action suspend` (or `shutdown_action` in the server configuration) makes every
+  shutdown (idle timer, `POST /shutdown`, SIGINT/SIGTERM, and the no-client grace) suspend what it
+  can before exiting. A client attaching to a session being suspended automatically cancels the
+  operation and the exit, except after a signal.
 - Tests: `tests/suspend_test.rs`, against `tests/suspend_test_kernel.py`.

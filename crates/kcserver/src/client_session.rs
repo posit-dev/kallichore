@@ -156,6 +156,7 @@ impl ClientSession {
             // Set the client socket path in the kernel state
             state.set_client_socket_path(self.socket_path.clone());
         }
+        crate::suspend::policy::on_attach(&self.state).await;
 
         // Interval timer for client pings
         let mut tick = tokio::time::interval(tokio::time::Duration::from_secs(10));
@@ -285,7 +286,7 @@ impl ClientSession {
         // Mark the session as disconnected
         {
             let mut state = self.state.write().await;
-            state.connected = false;
+            state.set_connected(false).await;
             // Clear the client socket path when disconnecting
             state.set_client_socket_path(None);
         }
@@ -623,7 +624,8 @@ impl ClientSession {
             state.set_connected(true).await;
             // Set the client socket path in the kernel state (None for named pipes)
             state.set_client_socket_path(self.socket_path.clone());
-        } // Create channels for bidirectional communication
+        }
+        crate::suspend::policy::on_attach(&self.state).await; // Create channels for bidirectional communication
         let (tx_to_pipe, mut rx_from_kernel) = tokio::sync::mpsc::channel::<String>(100);
         let (tx_to_kernel, rx_from_pipe) = tokio::sync::mpsc::channel::<String>(100);
 

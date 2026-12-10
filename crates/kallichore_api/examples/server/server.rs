@@ -206,9 +206,14 @@ where
     }
 
     /// Shut down all sessions and the server itself
-    async fn shutdown_server(&self, context: &C) -> Result<ShutdownServerResponse, ApiError> {
+    async fn shutdown_server(
+        &self,
+        shutdown_server: Option<models::ShutdownServer>,
+        context: &C,
+    ) -> Result<ShutdownServerResponse, ApiError> {
         info!(
-            "shutdown_server() - X-Span-ID: {:?}",
+            "shutdown_server({:?}) - X-Span-ID: {:?}",
+            shutdown_server,
             context.get().0.clone()
         );
         Err(ApiError("Api-Error: Operation is NOT implemented".into()))
