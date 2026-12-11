@@ -111,6 +111,14 @@ impl ClientSession {
             channel_message.channel
         );
 
+        if self
+            .state
+            .read()
+            .await
+            .refuse_if_suspended(&channel_message)
+        {
+            return;
+        }
         match self.ws_zmq_tx.send(channel_message).await {
             Ok(_) => {
                 log::trace!("Sent message to Jupyter");
@@ -656,6 +664,7 @@ impl ClientSession {
         // Spawn task to handle pipe messages and send them to the kernel
         let client_id_clone = self.client_id.clone();
         let ws_zmq_tx_clone = self.ws_zmq_tx.clone();
+        let state = self.state.clone();
         let mut rx_from_pipe = rx_from_pipe;
         tokio::spawn(async move {
             while let Some(message_str) = rx_from_pipe.recv().await {
@@ -669,6 +678,9 @@ impl ClientSession {
                 match serde_json::from_str::<WebsocketMessage>(&message_str) {
                     Ok(ws_message) => match ws_message {
                         WebsocketMessage::Jupyter(jupyter_message) => {
+                            if state.read().await.refuse_if_suspended(&jupyter_message) {
+                                continue;
+                            }
                             if let Err(e) = ws_zmq_tx_clone.send(jupyter_message).await {
                                 log::error!(
                                     "[client {}] Failed to send message to kernel: {}",

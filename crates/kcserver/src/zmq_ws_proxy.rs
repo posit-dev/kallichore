@@ -486,6 +486,9 @@ impl ZmqWsProxy {
             JupyterMsg::ExecuteRequest(_) => {
                 // Queue the message for execution
                 let mut state = self.state.write().await;
+                if state.refuse_if_suspended(&msg) {
+                    return Ok(());
+                }
                 let held = state.status == models::Status::Suspending;
                 if held {
                     state.execution_queue.pending.push_back(msg.clone());

@@ -81,6 +81,10 @@ impl KernelSession {
         )?;
         {
             let mut state = self.state.write().await;
+            // Messages for the old kernel that it never read
+            while let Ok(msg) = self.ws_zmq_rx.try_recv() {
+                state.refuse_if_suspended(&msg);
+            }
             state.env_vars = model.env.clone();
             state.working_directory = model.working_directory.clone();
             state.input_prompt = model.input_prompt.clone();
@@ -328,8 +332,9 @@ impl KernelSession {
         self.restore_interrupted(&kernel_dir, current).await;
     }
 
-    /// Every object is loaded: the snapshot is no longer needed.
-    async fn restore_finished(&self) {
+    /// Every object is loaded, or the session is restarting: the snapshot is
+    /// no longer needed.
+    pub(crate) async fn restore_finished(&self) {
         let id = &self.connection.session_id;
         if let Some(store) = super::store() {
             if let Err(e) = store.delete(id) {
@@ -342,6 +347,7 @@ impl KernelSession {
             state.restore.take().map(|mut r| {
                 r.state = Progress::Complete;
                 r.current = None;
+                r.failed_objects = 0;
                 r
             })
         };

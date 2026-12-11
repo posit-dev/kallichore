@@ -11,9 +11,10 @@ use kallichore_api::{
     GetServerConfigurationResponse, GetSessionHistoryResponse, GetSessionResponse,
     GetSuspendStoreResponse, GetSuspendedVariablesResponse, InterruptSessionResponse,
     KillSessionResponse, ListSessionsResponse, McpWorkspaceChannelResponse, NewSessionResponse,
-    RegisterMcpWorkspaceResponse, RestartSessionResponse, RestoreSessionResponse,
-    ResumeSessionResponse, ServerStatusResponse, SetServerConfigurationResponse,
-    ShutdownServerResponse, StartSessionResponse, SuspendAllResponse, SuspendSessionResponse,
+    ReassignSessionResponse, RegisterMcpWorkspaceResponse, RestartSessionResponse,
+    RestoreSessionResponse, ResumeSessionResponse, ServerStatusResponse,
+    SetServerConfigurationResponse, ShutdownServerResponse, StartSessionResponse,
+    SuspendAllResponse, SuspendSessionResponse,
 };
 
 // NOTE: Set environment variable RUST_LOG to the name of the executable (or "cargo run") to activate console logging for all loglevels.
@@ -69,6 +70,7 @@ fn main() {
                     "InterruptSession",
                     "KillSession",
                     "McpWorkspaceChannel",
+                    "ReassignSession",
                     "RestartSession",
                     "RestoreSession",
                     "ResumeSession",
@@ -342,6 +344,15 @@ fn main() {
                 (client.context() as &dyn Has<XSpanIdString>).get().clone()
             );
         }
+        /* Disabled because there's no example.
+        Some("ReassignSession") => {
+            let result = rt.block_on(client.reassign_session(
+                  "session_id_example".to_string(),
+                  ???
+            ));
+            info!("{:?} (X-Span-ID: {:?})", result, (client.context() as &dyn Has<XSpanIdString>).get().clone());
+        },
+        */
         Some("RestartSession") => {
             let result =
                 rt.block_on(client.restart_session("session_id_example".to_string(), None));

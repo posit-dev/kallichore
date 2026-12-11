@@ -18,6 +18,7 @@ Environment variables make it misbehave on purpose:
 - SUSPEND_TEST_SAVE_DELAY: seconds to wait after saving each object.
 - SUSPEND_TEST_HANG: "1" to accept `start` but never begin saving.
 - SUSPEND_TEST_FAIL_ONCE: "1" to fail the first save.
+- SUSPEND_TEST_EXIT_DELAY: seconds to wait before exiting after a suspend.
 - SUSPEND_TEST_DIE_ON_SAVE: "1" to exit after saving the first object.
 - SUSPEND_TEST_ESTIMATE: the `estimate_bytes` to report.
 - SUSPEND_TEST_LOAD_DELAY: seconds to wait before loading each object.
@@ -51,9 +52,20 @@ class SuspendTestKernel(IPythonKernel):
         self.dir = None
         self.pending = {}
         self.failed = {}
+        self.partial_sent = False
         self.totals = {"loaded_bytes": 0, "loaded_objects": 0}
         self.paused = True
         self.loader = None
+
+        # A comm target whose open keeps the shell busy, like a slow frontend comm
+        comm_open = self.shell_handlers["comm_open"]
+
+        def slow_comm_open(stream, ident, msg):
+            if msg["content"].get("target_name") == "suspend_test_slow":
+                time.sleep(3)
+            return comm_open(stream, ident, msg)
+
+        self.shell_handlers["comm_open"] = slow_comm_open
 
     @property
     def kernel_info(self):
@@ -203,6 +215,11 @@ class SuspendTestKernel(IPythonKernel):
         self.suspended = True
         complete("ok", bytes=written, object_count=len(manifest), skipped=skipped)
 
+    def do_shutdown(self, restart):
+        if self.suspended:
+            time.sleep(float(ENV("SUSPEND_TEST_EXIT_DELAY", "0")))
+        return super().do_shutdown(restart)
+
     async def do_execute(self, code, *args, **kwargs):
         if self.suspended:
             return {
@@ -235,8 +252,8 @@ class SuspendTestKernel(IPythonKernel):
         elif action == "pause":
             self.paused = True
         elif action == "discard":
-            for name in names or list(self.pending):
-                if self.pending.pop(name, None) is not None:
+            for name in names or list(self.pending) + list(self.failed):
+                if self.pending.pop(name, None) or self.failed.pop(name, None):
                     self.progress(name, "discarded", 0)
             self.check_complete()
 
@@ -276,7 +293,7 @@ class SuspendTestKernel(IPythonKernel):
         self.publish(self.prepare_parent, "restore_progress", content)
 
     def load_one(self, name):
-        entry = self.pending.pop(name, None)
+        entry = self.pending.pop(name, None) or self.failed.pop(name, {}).get("entry")
         if entry is None:
             return
         self.progress(name, "loading", entry["bytes"])
@@ -287,7 +304,7 @@ class SuspendTestKernel(IPythonKernel):
             with open(os.path.join(self.dir, entry["file"]), "rb") as f:
                 self.shell.user_ns[name] = pickle.load(f)
         except Exception as e:
-            self.failed[name] = str(e)
+            self.failed[name] = {"error": str(e), "entry": entry}
             self.progress(name, "failed", entry["bytes"], str(e))
         else:
             self.totals["loaded_bytes"] += entry["bytes"]
@@ -307,12 +324,17 @@ class SuspendTestKernel(IPythonKernel):
     def check_complete(self):
         if self.pending or self.prepare_parent is None:
             return
-        failed = [{"name": n, "error": e} for n, e in self.failed.items()]
+        failed = [{"name": n, "error": f["error"]} for n, f in self.failed.items()]
+        if failed and self.partial_sent:
+            return
         self.publish(
             self.prepare_parent, "restore_complete",
             {"status": "partial" if failed else "ok", "failed": failed},
         )
-        self.prepare_parent = None
+        # After `partial` the restore goes on until no failed object remains
+        self.partial_sent = bool(failed)
+        if not failed:
+            self.prepare_parent = None
 
 
 if __name__ == "__main__":

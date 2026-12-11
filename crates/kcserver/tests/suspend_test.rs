@@ -28,7 +28,7 @@ use kallichore_api::models::{
 };
 use kallichore_api::{
     ApiNoContext, ExecuteCodeResponse, GetServerConfigurationResponse, GetSessionResponse,
-    ListSessionsResponse, RestoreSessionResponse, ResumeSessionResponse,
+    ListSessionsResponse, ReassignSessionResponse, RestoreSessionResponse, ResumeSessionResponse,
     SetServerConfigurationResponse, ShutdownServerResponse, StartSessionResponse,
     SuspendAllResponse, SuspendSessionResponse,
 };
@@ -782,6 +782,413 @@ async fn test_no_client_grace() {
 }
 
 #[tokio::test]
+async fn test_no_client_grace_with_exit() {
+    let Some(python) = python().await else { return };
+    let (_tmp, store) = store_dir();
+    let mut server = server(&store, &[]).await;
+    let client = server.create_client().await;
+    let id = start_test_kernel(&client, &python, &[]).await;
+    let pid = session(&client, &id).await.process_id.unwrap();
+    let url = format!("ws://localhost:{}/sessions/{}/channels", server.port(), id);
+    let ws = CommunicationChannel::create_websocket(&url).await.unwrap();
+    set_grace(&client, 2).await;
+    drop(ws);
+    wait_exit(&mut server).await;
+    assert!(!alive(pid));
+    assert!(!session_dir(&store, &id).exists());
+}
+
+async fn reassign(
+    client: &Client,
+    id: &str,
+    req: models::ReassignSession,
+) -> ReassignSessionResponse {
+    client.reassign_session(id.to_string(), req).await.unwrap()
+}
+
+#[tokio::test]
+async fn test_reassign() {
+    let Some(python) = python().await else { return };
+    let (_tmp, store) = store_dir();
+    let server = server(&store, &["--instance-id", "inst-b"]).await;
+    let client = server.create_client().await;
+    let id = start_test_kernel(&client, &python, &[]).await;
+    execute(&client, &id, "a = 7").await;
+
+    let mut req = models::ReassignSession::new();
+    req.workspace_key = Some("file:///other".to_string());
+    req.client_metadata = Some(json!({ "sessionName": "adopted" }));
+    match reassign(&client, &id, req.clone()).await {
+        ReassignSessionResponse::InvalidRequest(e) => assert_eq!(e.code, "invalid_state"),
+        other => panic!("running: {:?}", other),
+    }
+    match reassign(&client, "no-such-session", req.clone()).await {
+        ReassignSessionResponse::SessionNotFound => {}
+        other => panic!("unknown: {:?}", other),
+    }
+
+    suspend(&client, &id).await;
+    // A field from a newer version must survive the rewrite
+    let path = session_dir(&store, &id).join("session.json");
+    let mut r = record(&store, &id);
+    r["x_future"] = json!(1);
+    std::fs::write(&path, serde_json::to_vec(&r).unwrap()).unwrap();
+
+    match reassign(&client, &id, req).await {
+        ReassignSessionResponse::Reassigned(s) => {
+            assert_eq!(s.status, Status::Suspended);
+            assert_eq!(s.workspace_key.as_deref(), Some("file:///other"));
+            assert_eq!(s.instance_id.as_deref(), Some("inst-b"));
+        }
+        other => panic!("reassign: {:?}", other),
+    }
+    let r = record(&store, &id);
+    assert_eq!(r["workspace_id"], "file:///other");
+    assert_eq!(r["client_metadata"]["sessionName"], "adopted");
+    assert_eq!(r["x_future"], 1);
+
+    // Without client_metadata the stored metadata is kept; no workspace means no folder
+    match reassign(&client, &id, models::ReassignSession::new()).await {
+        ReassignSessionResponse::Reassigned(s) => {
+            assert_eq!(s.workspace_key, None);
+            assert_eq!(s.client_metadata.unwrap()["sessionName"], "adopted");
+        }
+        other => panic!("reassign: {:?}", other),
+    }
+    let ListSessionsResponse::ListOfActiveSessions(listed) = client.list_sessions().await.unwrap();
+    let s = listed.sessions.iter().find(|s| s.session_id == id).unwrap();
+    assert_eq!(s.workspace_key, None);
+    assert!(!session_dir(&store, &id).join("lock").exists());
+
+    resume(&client, &id, None).await;
+    assert_eq!(execute(&client, &id, "print(a)").await.trim(), "7");
+}
+
+async fn restore_action(client: &Client, id: &str, action: RestoreActionAction, names: &[&str]) {
+    let mut req = RestoreAction::new(action);
+    req.names = Some(names.iter().map(|n| n.to_string()).collect());
+    match client.restore_session(id.to_string(), req).await.unwrap() {
+        RestoreSessionResponse::Done(_) => {}
+        other => panic!("restore: {:?}", other),
+    }
+}
+
+#[tokio::test]
+async fn test_partial_restore_ends_when_failures_are_dealt_with() {
+    let Some(python) = python().await else { return };
+    let (_tmp, store) = store_dir();
+    let server = server(&store, &[]).await;
+    let client = server.create_client().await;
+    let id = start_test_kernel(&client, &python, &[]).await;
+    execute(&client, &id, "a = 1\nb = 2\nc = 3").await;
+    suspend(&client, &id).await;
+
+    // Corrupt b and c, keeping b's good copy
+    let dir = session_dir(&store, &id).join(record(&store, &id)["kernel_dir"].as_str().unwrap());
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("manifest.json")).unwrap()).unwrap();
+    let file = |name: &str| {
+        let objects = manifest["objects"].as_array().unwrap();
+        let entry = objects.iter().find(|o| o["name"] == name).unwrap();
+        dir.join(entry["file"].as_str().unwrap())
+    };
+    let good_b = std::fs::read(file("b")).unwrap();
+    std::fs::write(file("b"), b"garbage").unwrap();
+    std::fs::write(file("c"), b"garbage").unwrap();
+
+    resume(&client, &id, None).await;
+    let url = format!("ws://localhost:{}/sessions/{}/channels", server.port(), id);
+    let mut ws = CommunicationChannel::create_websocket(&url).await.unwrap();
+    restore_action(&client, &id, RestoreActionAction::Load, &[]).await;
+    wait_for(&client, &id, "partial", |s| {
+        s.restore.as_ref().is_some_and(|r| {
+            r.state == models::RestoreProgressState::Complete && r.failed_objects == 2
+        })
+    })
+    .await;
+
+    // Retry b after fixing it; the snapshot stays while c has failed
+    std::fs::write(file("b"), good_b).unwrap();
+    restore_action(&client, &id, RestoreActionAction::Load, &["b"]).await;
+    wait_for(&client, &id, "b loaded", |s| {
+        s.restore.as_ref().is_some_and(|r| r.failed_objects == 1)
+    })
+    .await;
+    assert!(session_dir(&store, &id).join("lock").exists());
+
+    // Discarding the last failure ends the restore
+    restore_action(&client, &id, RestoreActionAction::Discard, &["c"]).await;
+    wait_for(&client, &id, "restore over", |s| {
+        s.restore.is_none() && s.suspend.is_none()
+    })
+    .await;
+    assert!(!session_dir(&store, &id).exists(), "snapshot not deleted");
+    assert_eq!(
+        last_restore_progress(&mut ws).await,
+        (Some("complete".to_string()), Some(0))
+    );
+    assert_eq!(execute(&client, &id, "print(a + b)").await.trim(), "3");
+}
+
+/// The state and failure count of the last restore progress on `ws`.
+async fn last_restore_progress(ws: &mut CommunicationChannel) -> (Option<String>, Option<i64>) {
+    let mut last = None;
+    while let Ok(Ok(Some(text))) =
+        tokio::time::timeout(Duration::from_millis(500), ws.receive_message()).await
+    {
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+        if let Some(p) = find_key(&v, "failed_objects") {
+            last = Some(p.clone());
+        }
+    }
+    let last = last.expect("no restore progress");
+    (
+        last["state"].as_str().map(str::to_string),
+        last["failed_objects"].as_i64(),
+    )
+}
+
+/// The first object in `v` that has `key`.
+fn find_key<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+    match v {
+        serde_json::Value::Object(map) if map.contains_key(key) => Some(v),
+        serde_json::Value::Object(map) => map.values().find_map(|c| find_key(c, key)),
+        serde_json::Value::Array(items) => items.iter().find_map(|c| find_key(c, key)),
+        _ => None,
+    }
+}
+
+async fn restart(client: &Client, id: &str) {
+    match client.restart_session(id.to_string(), None).await.unwrap() {
+        kallichore_api::RestartSessionResponse::Restarted(_) => {}
+        other => panic!("restart: {:?}", other),
+    }
+    wait_for(client, id, "idle", |s| s.status == Status::Idle).await;
+}
+
+#[tokio::test]
+async fn test_restart_suspended() {
+    let Some(python) = python().await else { return };
+    let (_tmp, store) = store_dir();
+    let server = server(&store, &[]).await;
+    let client = server.create_client().await;
+    let id = start_test_kernel(&client, &python, &[]).await;
+    execute(&client, &id, "a = 1").await;
+    suspend(&client, &id).await;
+
+    restart(&client, &id).await;
+    assert!(!session_dir(&store, &id).exists(), "snapshot not deleted");
+    let s = session(&client, &id).await;
+    assert!(s.suspend.is_none() && s.restore.is_none());
+    assert_eq!(
+        execute(&client, &id, "print('a' in dir())").await.trim(),
+        "False"
+    );
+}
+
+#[tokio::test]
+async fn test_restart_during_partial_restore() {
+    let Some(python) = python().await else { return };
+    let (_tmp, store) = store_dir();
+    let server = server(&store, &[]).await;
+    let client = server.create_client().await;
+    let id = start_test_kernel(&client, &python, &[]).await;
+    execute(&client, &id, "a = 1\nb = 2").await;
+    suspend(&client, &id).await;
+    let dir = session_dir(&store, &id).join(record(&store, &id)["kernel_dir"].as_str().unwrap());
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("manifest.json")).unwrap()).unwrap();
+    for entry in manifest["objects"].as_array().unwrap() {
+        if entry["name"] == "b" {
+            std::fs::write(dir.join(entry["file"].as_str().unwrap()), b"garbage").unwrap();
+        }
+    }
+    resume(&client, &id, None).await;
+    restore_action(&client, &id, RestoreActionAction::Load, &[]).await;
+    wait_for(&client, &id, "partial", |s| {
+        s.restore.as_ref().is_some_and(|r| r.failed_objects == 1)
+    })
+    .await;
+
+    restart(&client, &id).await;
+    assert!(!session_dir(&store, &id).exists(), "snapshot not deleted");
+    let s = session(&client, &id).await;
+    assert!(s.suspend.is_none() && s.restore.is_none());
+    assert_eq!(
+        execute(&client, &id, "print('a' in dir())").await.trim(),
+        "False"
+    );
+}
+
+#[tokio::test]
+async fn test_no_client_grace_with_nothing_running() {
+    let Some(python) = python().await else { return };
+    let (_tmp, store) = store_dir();
+    let mut server = server(&store, &[]).await;
+    let client = server.create_client().await;
+    let id = start_test_kernel(&client, &python, &[]).await;
+    execute(&client, &id, "a = 1").await;
+    suspend(&client, &id).await;
+    set_grace(&client, 2).await;
+    wait_exit(&mut server).await;
+    assert_eq!(record(&store, &id)["state"], "suspended");
+
+    // A server with no sessions at all
+    let mut server = self::server(&store, &[]).await;
+    set_grace(&server.create_client().await, 2).await;
+    wait_exit(&mut server).await;
+}
+
+/// Collect the `ename` of every execute reply on `ws` for `wait`.
+async fn ws_replies(ws: &mut CommunicationChannel, wait: Duration) -> Vec<(String, String)> {
+    let mut replies = vec![];
+    let deadline = Instant::now() + wait;
+    while Instant::now() < deadline {
+        if let Ok(Ok(Some(text))) =
+            tokio::time::timeout(Duration::from_millis(200), ws.receive_message()).await
+        {
+            let v: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+            if v["header"]["msg_type"] == "execute_reply" {
+                replies.push((
+                    v["parent_header"]["msg_id"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string(),
+                    v["content"]["ename"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string(),
+                ));
+            }
+        }
+    }
+    replies
+}
+
+#[tokio::test]
+async fn test_no_execution_lost_after_saving() {
+    let Some(python) = python().await else { return };
+    let (_tmp, store) = store_dir();
+    let server = server(&store, &[]).await;
+    let client = server.create_client().await;
+    let id = start_test_kernel(&client, &python, &[("SUSPEND_TEST_EXIT_DELAY", "3")]).await;
+    execute(&client, &id, "a = 1").await;
+    let url = format!("ws://localhost:{}/sessions/{}/channels", server.port(), id);
+    let mut ws = CommunicationChannel::create_websocket(&url).await.unwrap();
+
+    match client
+        .suspend_session(id.clone(), suspend_req())
+        .await
+        .unwrap()
+    {
+        SuspendSessionResponse::SuspendStarted(_) => {}
+        other => panic!("suspend: {:?}", other),
+    }
+    // The kernel has written its state and is slow to exit
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !std::fs::read_dir(session_dir(&store, &id))
+        .unwrap()
+        .flatten()
+        .any(|e| e.path().join("variables.json").exists())
+    {
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let s = session(&client, &id).await;
+    assert_eq!(s.status, Status::Suspending);
+    // The suspend is recorded before the kernel has gone
+    let info = s.suspend.unwrap();
+    assert!(info.disk_bytes.unwrap() > 0);
+    assert_eq!(info.object_count, Some(1));
+    assert_eq!(record(&store, &id)["state"], "suspended");
+    let mut sent = vec![];
+    for _ in 0..2 {
+        let msg = execute_msg("print('stale')");
+        if let WebsocketMessage::Jupyter(m) = &msg {
+            sent.push(m.header.msg_id.clone());
+        }
+        ws.send_message(&msg).await.unwrap();
+    }
+    wait_for(&client, &id, "suspended", |s| s.status == Status::Suspended).await;
+    let msg = execute_msg("print('stale')");
+    if let WebsocketMessage::Jupyter(m) = &msg {
+        sent.push(m.header.msg_id.clone());
+    }
+    ws.send_message(&msg).await.unwrap();
+
+    let replies = ws_replies(&mut ws, Duration::from_secs(3)).await;
+    for id in &sent {
+        assert!(
+            replies
+                .iter()
+                .any(|(p, e)| p == id && e == "SessionSuspended"),
+            "no SessionSuspended reply for {}: {:?}",
+            id,
+            replies
+        );
+    }
+
+    // Nothing stale runs after resuming
+    resume(&client, &id, None).await;
+    assert!(ws_replies(&mut ws, Duration::from_secs(2)).await.is_empty());
+}
+
+#[tokio::test]
+async fn test_comm_traffic_does_not_block_suspend() {
+    let Some(python) = python().await else { return };
+    let (_tmp, store) = store_dir();
+    let server = server(&store, &[]).await;
+    let client = server.create_client().await;
+    let id = start_test_kernel(&client, &python, &[]).await;
+    execute(&client, &id, "a = 1").await;
+    let url = format!("ws://localhost:{}/sessions/{}/channels", server.port(), id);
+    let mut ws = CommunicationChannel::create_websocket(&url).await.unwrap();
+
+    // The kernel is busy handling a comm_open for 3 seconds
+    let comm_open = WebsocketMessage::Jupyter(JupyterMessage {
+        header: JupyterMessageHeader {
+            msg_id: Uuid::new_v4().to_string(),
+            msg_type: "comm_open".to_string(),
+        },
+        parent_header: None,
+        channel: JupyterChannel::Shell,
+        content: json!({"comm_id": Uuid::new_v4().to_string(),
+            "target_name": "suspend_test_slow", "data": {}}),
+        metadata: json!({}),
+        buffers: vec![],
+    });
+    ws.send_message(&comm_open).await.unwrap();
+    wait_for(&client, &id, "busy", |s| s.status == Status::Busy).await;
+
+    let mut req = suspend_req();
+    req.dry_run = Some(true);
+    match client.suspend_session(id.clone(), req).await.unwrap() {
+        SuspendSessionResponse::DryRunResult(check) => {
+            assert!(check.blockers.is_empty(), "{:?}", check.blockers)
+        }
+        other => panic!("dry run: {:?}", other),
+    }
+    assert_eq!(session(&client, &id).await.status, Status::Busy);
+
+    // Running code still blocks
+    wait_for(&client, &id, "idle", |s| s.status == Status::Idle).await;
+    ws.send_message(&execute_msg("import time; time.sleep(3)"))
+        .await
+        .unwrap();
+    wait_for(&client, &id, "busy", |s| s.status == Status::Busy).await;
+    let mut req = suspend_req();
+    req.dry_run = Some(true);
+    match client.suspend_session(id.clone(), req).await.unwrap() {
+        SuspendSessionResponse::DryRunResult(check)
+        | SuspendSessionResponse::TheSessionCannotBeSuspended(check) => {
+            assert_eq!(check.blockers[0].kind, "busy")
+        }
+        other => panic!("dry run: {:?}", other),
+    }
+}
+
+#[tokio::test]
 async fn test_cancel_on_attach() {
     let Some(python) = python().await else { return };
     let (_tmp, store) = store_dir();
@@ -933,7 +1340,10 @@ async fn test_control_status_does_not_release_queue() {
     let mut req = suspend_req();
     req.dry_run = Some(true);
     match client.suspend_session(id.clone(), req).await.unwrap() {
-        SuspendSessionResponse::DryRunResult(check) => assert_eq!(check.blockers[0].kind, "busy"),
+        SuspendSessionResponse::DryRunResult(check)
+        | SuspendSessionResponse::TheSessionCannotBeSuspended(check) => {
+            assert_eq!(check.blockers[0].kind, "busy")
+        }
         other => panic!("{:?}", other),
     }
     let mut ws_req = execute_msg("");
@@ -1033,6 +1443,12 @@ async fn test_second_server_cannot_take_a_resuming_session() {
     {
         SuspendSessionResponse::InvalidRequest(e) => assert_eq!(e.code, "invalid_state"),
         other => panic!("suspend from a second server: {:?}", other),
+    }
+    match other.restart_session(id.clone(), None).await.unwrap() {
+        kallichore_api::RestartSessionResponse::RestartFailed(e) => {
+            assert_eq!(e.error.code, "invalid_state")
+        }
+        other => panic!("restart from a second server: {:?}", other),
     }
     assert!(session_dir(&store, &id).join("lock").exists());
     assert_eq!(execute(&client, &id, "print(a)").await.trim(), "1");

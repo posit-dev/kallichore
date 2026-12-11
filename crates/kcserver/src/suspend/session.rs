@@ -101,7 +101,7 @@ impl KernelSession {
                 ));
                 return Ok(check);
             }
-            if state.status != models::Status::Idle || !queue_empty(&state) {
+            if running_code(&state) {
                 check
                     .blockers
                     .push(blocker("busy", format!("The session is {}", state.status)));
@@ -186,7 +186,7 @@ impl KernelSession {
         // Enter `suspending` only if nothing started meanwhile
         {
             let mut state = self.state.write().await;
-            if state.status != models::Status::Idle || !queue_empty(&state) {
+            if running_code(&state) {
                 check
                     .blockers
                     .push(blocker("busy", format!("The session is {}", state.status)));
@@ -475,17 +475,20 @@ impl KernelSession {
     ) {
         let store = store().expect("suspend store");
         let id = &record.session_id;
-        let held: Vec<JupyterMessage> = {
+        let disk_bytes = dir_size(dir);
+        {
             let mut state = self.state.write().await;
             state.suspend_exit_expected = true;
-            state.execution_queue.pending.drain(..).collect()
-        };
-        for msg in held {
-            self.reply_suspended(&msg).await;
+            let held: Vec<JupyterMessage> = state.execution_queue.pending.drain(..).collect();
+            for msg in held {
+                state.refuse_if_suspended(&msg);
+            }
         }
-        self.stop_kernel().await;
 
-        let disk_bytes = dir_size(dir);
+        // The state is saved: record it before the kernel goes, so the
+        // session is complete as soon as clients see it suspended. Until the
+        // exit the session is still `suspending` here, which keeps this
+        // server from acting on the record.
         let result = store.update(id, |r| {
             r.state = RecordState::Suspended;
             r.suspended_at = Some(Utc::now());
@@ -501,14 +504,16 @@ impl KernelSession {
             }
         }
         store.release(id);
+        match result {
+            Ok(record) => self.state.write().await.suspend_info = Some(record.suspend_info()),
+            Err(e) => log::error!("[session {}] Failed to record suspend: {}", id, e),
+        }
+
+        self.stop_kernel().await;
 
         let mut state = self.state.write().await;
         state.suspend_cancel = None;
         state.restore = None;
-        match result {
-            Ok(record) => state.suspend_info = Some(record.suspend_info()),
-            Err(e) => log::error!("[session {}] Failed to record suspend: {}", id, e),
-        }
         // The exit normally leaves the session suspended already
         if state.status != models::Status::Suspended {
             state
@@ -621,43 +626,53 @@ impl KernelSession {
         self.notify(KernelMessage::SuspendFailed(f)).await;
     }
 
-    /// Answer an execution that was held while suspending, as the kernel
-    /// would have if it had refused it.
-    async fn reply_suspended(&self, request: &JupyterMessage) {
-        let parent = Some(request.header.clone());
-        let reply = JupyterMessage {
-            header: JupyterMessageHeader {
-                msg_id: make_message_id(),
-                msg_type: "execute_reply".to_string(),
-            },
-            parent_header: parent.clone(),
-            channel: JupyterChannel::Shell,
-            content: json!({
-                "status": "error", "ename": "SessionSuspended",
-                "evalue": "The session was suspended", "traceback": [], "execution_count": 0,
-            }),
-            metadata: json!({}),
-            buffers: vec![],
-        };
-        let idle = JupyterMessage {
-            header: JupyterMessageHeader {
-                msg_id: make_message_id(),
-                msg_type: "status".to_string(),
-            },
-            parent_header: parent,
-            channel: JupyterChannel::IOPub,
-            content: json!({ "execution_state": "idle" }),
-            metadata: json!({}),
-            buffers: vec![],
-        };
-        for msg in [reply, idle] {
-            let _ = self.ws_json_tx.send(WebsocketMessage::Jupyter(msg)).await;
-        }
-    }
-
     pub(crate) async fn notify(&self, msg: KernelMessage) {
         let _ = self.ws_json_tx.send(WebsocketMessage::Kernel(msg)).await;
     }
+}
+
+/// What an execute request the session can no longer run gets, as if the
+/// kernel had refused it: an `execute_reply` with `SessionSuspended`, then
+/// idle.
+pub(crate) fn suspended_replies(request: &JupyterMessage) -> [JupyterMessage; 2] {
+    let parent = Some(request.header.clone());
+    let reply = JupyterMessage {
+        header: JupyterMessageHeader {
+            msg_id: make_message_id(),
+            msg_type: "execute_reply".to_string(),
+        },
+        parent_header: parent.clone(),
+        channel: JupyterChannel::Shell,
+        content: json!({
+            "status": "error", "ename": "SessionSuspended",
+            "evalue": "The session was suspended", "traceback": [], "execution_count": 0,
+        }),
+        metadata: json!({}),
+        buffers: vec![],
+    };
+    let idle = JupyterMessage {
+        header: JupyterMessageHeader {
+            msg_id: make_message_id(),
+            msg_type: "status".to_string(),
+        },
+        parent_header: parent,
+        channel: JupyterChannel::IOPub,
+        content: json!({ "execution_state": "idle" }),
+        metadata: json!({}),
+        buffers: vec![],
+    };
+    [reply, idle]
+}
+
+/// Whether the session is running or about to run code, or is not running
+/// at all. Busy handling a comm or other request does not count: a kernel
+/// suspends between requests.
+fn running_code(state: &KernelState) -> bool {
+    let executing = state.status == models::Status::Busy
+        && state.busy_reason.as_deref() == Some("execute_request");
+    !matches!(state.status, models::Status::Idle | models::Status::Busy)
+        || executing
+        || !queue_empty(state)
 }
 
 fn queue_empty(state: &KernelState) -> bool {

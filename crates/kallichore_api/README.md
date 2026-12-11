@@ -14,7 +14,7 @@ To see how to make this your own, look here:
 [README]((https://openapi-generator.tech))
 
 - API version: 1.0.0
-- Build date: 2026-12-10T11:27:24.224429-08:00[America/Los_Angeles]
+- Build date: 2026-12-10T14:13:27.825760-08:00[America/Los_Angeles]
 - Generator version: 7.17.0
 
 For more information, please visit [https://posit.co](https://posit.co)
@@ -164,6 +164,7 @@ Method | HTTP request | Description
 [**interrupt-session**](docs/default_api.md#interrupt-session) | **POST** /sessions/{session_id}/interrupt | Interrupt session
 [**kill-session**](docs/default_api.md#kill-session) | **POST** /sessions/{session_id}/kill | Force quit session
 [**mcp-workspace-channel**](docs/default_api.md#mcp-workspace-channel) | **GET** /mcp/workspaces/{workspace_id}/channel | Upgrade to a WebSocket carrying the MCP frontend channel
+[**reassign-session**](docs/default_api.md#reassign-session) | **POST** /sessions/{session_id}/reassign | Give a suspended session to another workspace
 [**restart-session**](docs/default_api.md#restart-session) | **POST** /sessions/{session_id}/restart | Restart a session
 [**restore-session**](docs/default_api.md#restore-session) | **POST** /sessions/{session_id}/restore | Control the restore of a resumed session
 [**resume-session**](docs/default_api.md#resume-session) | **POST** /sessions/{session_id}/resume | Resume a suspended session
@@ -194,6 +195,7 @@ Method | HTTP request | Description
  - [McpWorkspaceStatus](docs/McpWorkspaceStatus.md)
  - [NewSession](docs/NewSession.md)
  - [NewSession200Response](docs/NewSession200Response.md)
+ - [ReassignSession](docs/ReassignSession.md)
  - [ResourceUsage](docs/ResourceUsage.md)
  - [RestartSession](docs/RestartSession.md)
  - [RestoreAction](docs/RestoreAction.md)

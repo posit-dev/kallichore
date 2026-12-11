@@ -103,7 +103,7 @@ use kallichore_api::{
     DeregisterMcpWorkspaceResponse, ExecuteCodeResponse, GetServerConfigurationResponse,
     GetSessionHistoryResponse, GetSessionResponse, GetSuspendStoreResponse,
     GetSuspendedVariablesResponse, InterruptSessionResponse, KillSessionResponse,
-    ListSessionsResponse, McpWorkspaceChannelResponse, NewSessionResponse,
+    ListSessionsResponse, McpWorkspaceChannelResponse, NewSessionResponse, ReassignSessionResponse,
     RegisterMcpWorkspaceResponse, RestartSessionResponse, RestoreSessionResponse,
     ResumeSessionResponse, ServerStatusResponse, SetServerConfigurationResponse,
     ShutdownServerResponse, StartSessionResponse, SuspendAllResponse, SuspendSessionResponse,
@@ -414,6 +414,22 @@ where
         info!(
             "mcp_workspace_channel(\"{}\") - X-Span-ID: {:?}",
             workspace_id,
+            context.get().0.clone()
+        );
+        Err(ApiError("Api-Error: Operation is NOT implemented".into()))
+    }
+
+    /// Give a suspended session to another workspace
+    async fn reassign_session(
+        &self,
+        session_id: String,
+        reassign_session: models::ReassignSession,
+        context: &C,
+    ) -> Result<ReassignSessionResponse, ApiError> {
+        info!(
+            "reassign_session(\"{}\", {:?}) - X-Span-ID: {:?}",
+            session_id,
+            reassign_session,
             context.get().0.clone()
         );
         Err(ApiError("Api-Error: Operation is NOT implemented".into()))

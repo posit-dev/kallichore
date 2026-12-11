@@ -12,9 +12,10 @@ use kallichore_api::{
     GetServerConfigurationResponse, GetSessionHistoryResponse, GetSessionResponse,
     GetSuspendStoreResponse, GetSuspendedVariablesResponse, InterruptSessionResponse,
     KillSessionResponse, ListSessionsResponse, McpWorkspaceChannelResponse, NewSessionResponse,
-    RegisterMcpWorkspaceResponse, RestartSessionResponse, RestoreSessionResponse,
-    ResumeSessionResponse, ServerStatusResponse, SetServerConfigurationResponse,
-    ShutdownServerResponse, StartSessionResponse, SuspendAllResponse, SuspendSessionResponse,
+    ReassignSessionResponse, RegisterMcpWorkspaceResponse, RestartSessionResponse,
+    RestoreSessionResponse, ResumeSessionResponse, ServerStatusResponse,
+    SetServerConfigurationResponse, ShutdownServerResponse, StartSessionResponse,
+    SuspendAllResponse, SuspendSessionResponse,
 };
 use simple_logger::SimpleLogger;
 use swagger::{AuthData, ContextBuilder, EmptyContext, Push, XSpanIdString};
@@ -146,6 +147,12 @@ enum Operation {
     KillSession { session_id: String },
     /// Upgrade to a WebSocket carrying the MCP frontend channel
     McpWorkspaceChannel { workspace_id: String },
+    /// Give a suspended session to another workspace
+    ReassignSession {
+        session_id: String,
+        #[clap(value_parser = parse_json::<models::ReassignSession>)]
+        reassign_session: models::ReassignSession,
+    },
     /// Restart a session
     RestartSession {
         session_id: String,
@@ -656,6 +663,31 @@ async fn main() -> Result<()> {
                 }
                 McpWorkspaceChannelResponse::Unauthorized => "Unauthorized\n".to_string(),
                 McpWorkspaceChannelResponse::WorkspaceNotFound => "WorkspaceNotFound\n".to_string(),
+            }
+        }
+        Operation::ReassignSession {
+            session_id,
+            reassign_session,
+        } => {
+            info!(
+                "Performing a ReassignSession request on {:?}",
+                (&session_id)
+            );
+
+            let result = client
+                .reassign_session(session_id, reassign_session)
+                .await?;
+            debug!("Result: {:?}", result);
+
+            match result {
+                ReassignSessionResponse::Reassigned(body) => {
+                    "Reassigned\n".to_string() + &serde_json::to_string_pretty(&body)?
+                }
+                ReassignSessionResponse::InvalidRequest(body) => {
+                    "InvalidRequest\n".to_string() + &serde_json::to_string_pretty(&body)?
+                }
+                ReassignSessionResponse::SessionNotFound => "SessionNotFound\n".to_string(),
+                ReassignSessionResponse::Unauthorized => "Unauthorized\n".to_string(),
             }
         }
         Operation::RestartSession {

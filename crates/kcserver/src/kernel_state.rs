@@ -116,6 +116,9 @@ pub struct KernelState {
 
     /// Why the last suspend failed.
     pub suspend_failure: Option<SuspendFailure>,
+
+    /// The message type of the request that last made the kernel busy.
+    pub busy_reason: Option<String>,
 }
 
 impl KernelState {
@@ -154,6 +157,7 @@ impl KernelState {
             suspend_cancel: None,
             suspend_exit_expected: false,
             suspend_failure: None,
+            busy_reason: None,
         }
     }
 
@@ -220,6 +224,21 @@ impl KernelState {
         }
     }
 
+    /// Answer `msg` with `SessionSuspended` if it is an execute request and
+    /// the kernel has saved its state (it is exiting or gone). Returns
+    /// whether it was answered.
+    pub fn refuse_if_suspended(&self, msg: &JupyterMessage) -> bool {
+        if msg.header.msg_type != "execute_request"
+            || !(self.suspend_exit_expected || self.status == models::Status::Suspended)
+        {
+            return false;
+        }
+        for reply in crate::suspend::session::suspended_replies(msg) {
+            let _ = self.ws_json_tx.try_send(WebsocketMessage::Jupyter(reply));
+        }
+        true
+    }
+
     /// The status a kernel's exit leaves the session in: suspended after a
     /// completed suspend or during an unfinished resume, exited otherwise.
     pub fn status_after_exit(&self) -> models::Status {
@@ -242,6 +261,11 @@ impl KernelState {
                 None => "".to_string(),
             }
         );
+
+        self.busy_reason = match status {
+            models::Status::Busy => reason.clone(),
+            _ => None,
+        };
 
         // If the status didn't change, don't perform any side effects or notify the client.
         if self.status == status {
@@ -271,7 +295,13 @@ impl KernelState {
 
         // When the process is gone ...
         if matches!(status, models::Status::Exited | models::Status::Suspended) {
-            // ... clear the execution queue
+            // ... answer or clear the execution queue
+            if status == models::Status::Suspended {
+                let queue = std::mem::replace(&mut self.execution_queue, ExecutionQueue::new());
+                for msg in queue.active.iter().chain(queue.pending.iter()) {
+                    self.refuse_if_suspended(msg);
+                }
+            }
             self.execution_queue.clear();
             // ... clear the process ID (no longer running)
             self.process_id = None;

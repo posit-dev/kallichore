@@ -25,6 +25,7 @@ docs/McpWorkspaceRegistration.md
 docs/McpWorkspaceStatus.md
 docs/NewSession.md
 docs/NewSession200Response.md
+docs/ReassignSession.md
 docs/ResourceUsage.md
 docs/RestartSession.md
 docs/RestoreAction.md

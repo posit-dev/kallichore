@@ -292,6 +292,19 @@ pub enum McpWorkspaceChannelResponse {
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 #[must_use]
+pub enum ReassignSessionResponse {
+    /// Reassigned
+    Reassigned(models::ActiveSession),
+    /// Invalid request (suspend_disabled, invalid_state)
+    InvalidRequest(models::Error),
+    /// Session not found
+    SessionNotFound,
+    /// Unauthorized
+    Unauthorized,
+}
+
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[must_use]
 pub enum RestartSessionResponse {
     /// Restarted
     Restarted(serde_json::Value),
@@ -515,6 +528,14 @@ pub trait Api<C: Send + Sync> {
         context: &C,
     ) -> Result<McpWorkspaceChannelResponse, ApiError>;
 
+    /// Give a suspended session to another workspace
+    async fn reassign_session(
+        &self,
+        session_id: String,
+        reassign_session: models::ReassignSession,
+        context: &C,
+    ) -> Result<ReassignSessionResponse, ApiError>;
+
     /// Restart a session
     async fn restart_session(
         &self,
@@ -674,6 +695,13 @@ pub trait ApiNoContext<C: Send + Sync> {
         &self,
         workspace_id: String,
     ) -> Result<McpWorkspaceChannelResponse, ApiError>;
+
+    /// Give a suspended session to another workspace
+    async fn reassign_session(
+        &self,
+        session_id: String,
+        reassign_session: models::ReassignSession,
+    ) -> Result<ReassignSessionResponse, ApiError>;
 
     /// Restart a session
     async fn restart_session(
@@ -926,6 +954,18 @@ impl<T: Api<C> + Send + Sync, C: Clone + Send + Sync> ApiNoContext<C> for Contex
         let context = self.context().clone();
         self.api()
             .mcp_workspace_channel(workspace_id, &context)
+            .await
+    }
+
+    /// Give a suspended session to another workspace
+    async fn reassign_session(
+        &self,
+        session_id: String,
+        reassign_session: models::ReassignSession,
+    ) -> Result<ReassignSessionResponse, ApiError> {
+        let context = self.context().clone();
+        self.api()
+            .reassign_session(session_id, reassign_session, &context)
             .await
     }
 

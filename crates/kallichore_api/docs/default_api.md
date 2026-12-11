@@ -27,6 +27,7 @@ Method | HTTP request | Description
 **interrupt-session**](default_api.md#interrupt-session) | **POST** /sessions/{session_id}/interrupt | Interrupt session
 **kill-session**](default_api.md#kill-session) | **POST** /sessions/{session_id}/kill | Force quit session
 **mcp-workspace-channel**](default_api.md#mcp-workspace-channel) | **GET** /mcp/workspaces/{workspace_id}/channel | Upgrade to a WebSocket carrying the MCP frontend channel
+**reassign-session**](default_api.md#reassign-session) | **POST** /sessions/{session_id}/reassign | Give a suspended session to another workspace
 **restart-session**](default_api.md#restart-session) | **POST** /sessions/{session_id}/restart | Restart a session
 **restore-session**](default_api.md#restore-session) | **POST** /sessions/{session_id}/restore | Control the restore of a resumed session
 **resume-session**](default_api.md#resume-session) | **POST** /sessions/{session_id}/resume | Resume a suspended session
@@ -610,6 +611,34 @@ No authorization required
 ### HTTP request headers
 
  - **Content-Type**: Not defined
+ - **Accept**: application/json
+
+[[Back to top]](#) [[Back to API list]](../README.md#documentation-for-api-endpoints) [[Back to Model list]](../README.md#documentation-for-models) [[Back to README]](../README.md)
+
+# **reassign-session**
+> models::ActiveSession reassign-session(session_id, reassign_session)
+Give a suspended session to another workspace
+
+Rewrites the stored record's workspace and client metadata, and sets its instance_id to this server's. Only for suspended sessions that no live supervisor holds.
+
+### Required Parameters
+
+Name | Type | Description  | Notes
+------------- | ------------- | ------------- | -------------
+  **session_id** | **String**|  | 
+  **reassign_session** | [**ReassignSession**](ReassignSession.md)|  | 
+
+### Return type
+
+[**models::ActiveSession**](activeSession.md)
+
+### Authorization
+
+No authorization required
+
+### HTTP request headers
+
+ - **Content-Type**: application/json
  - **Accept**: application/json
 
 [[Back to top]](#) [[Back to API list]](../README.md#documentation-for-api-endpoints) [[Back to Model list]](../README.md#documentation-for-models) [[Back to README]](../README.md)

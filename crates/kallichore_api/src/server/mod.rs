@@ -32,7 +32,7 @@ use crate::{
     DeregisterMcpWorkspaceResponse, ExecuteCodeResponse, GetServerConfigurationResponse,
     GetSessionHistoryResponse, GetSessionResponse, GetSuspendStoreResponse,
     GetSuspendedVariablesResponse, InterruptSessionResponse, KillSessionResponse,
-    ListSessionsResponse, McpWorkspaceChannelResponse, NewSessionResponse,
+    ListSessionsResponse, McpWorkspaceChannelResponse, NewSessionResponse, ReassignSessionResponse,
     RegisterMcpWorkspaceResponse, RestartSessionResponse, RestoreSessionResponse,
     ResumeSessionResponse, ServerStatusResponse, SetServerConfigurationResponse,
     ShutdownServerResponse, StartSessionResponse, SuspendAllResponse, SuspendSessionResponse,
@@ -59,6 +59,7 @@ mod paths {
             r"^/sessions/(?P<session_id>[^/?#]*)/history$",
             r"^/sessions/(?P<session_id>[^/?#]*)/interrupt$",
             r"^/sessions/(?P<session_id>[^/?#]*)/kill$",
+            r"^/sessions/(?P<session_id>[^/?#]*)/reassign$",
             r"^/sessions/(?P<session_id>[^/?#]*)/restart$",
             r"^/sessions/(?P<session_id>[^/?#]*)/restore$",
             r"^/sessions/(?P<session_id>[^/?#]*)/resume$",
@@ -147,59 +148,66 @@ mod paths {
             regex::Regex::new(r"^/sessions/(?P<session_id>[^/?#]*)/kill$")
                 .expect("Unable to create regex for SESSIONS_SESSION_ID_KILL");
     }
-    pub(crate) static ID_SESSIONS_SESSION_ID_RESTART: usize = 14;
+    pub(crate) static ID_SESSIONS_SESSION_ID_REASSIGN: usize = 14;
+    lazy_static! {
+        pub static ref REGEX_SESSIONS_SESSION_ID_REASSIGN: regex::Regex =
+            #[allow(clippy::invalid_regex)]
+            regex::Regex::new(r"^/sessions/(?P<session_id>[^/?#]*)/reassign$")
+                .expect("Unable to create regex for SESSIONS_SESSION_ID_REASSIGN");
+    }
+    pub(crate) static ID_SESSIONS_SESSION_ID_RESTART: usize = 15;
     lazy_static! {
         pub static ref REGEX_SESSIONS_SESSION_ID_RESTART: regex::Regex =
             #[allow(clippy::invalid_regex)]
             regex::Regex::new(r"^/sessions/(?P<session_id>[^/?#]*)/restart$")
                 .expect("Unable to create regex for SESSIONS_SESSION_ID_RESTART");
     }
-    pub(crate) static ID_SESSIONS_SESSION_ID_RESTORE: usize = 15;
+    pub(crate) static ID_SESSIONS_SESSION_ID_RESTORE: usize = 16;
     lazy_static! {
         pub static ref REGEX_SESSIONS_SESSION_ID_RESTORE: regex::Regex =
             #[allow(clippy::invalid_regex)]
             regex::Regex::new(r"^/sessions/(?P<session_id>[^/?#]*)/restore$")
                 .expect("Unable to create regex for SESSIONS_SESSION_ID_RESTORE");
     }
-    pub(crate) static ID_SESSIONS_SESSION_ID_RESUME: usize = 16;
+    pub(crate) static ID_SESSIONS_SESSION_ID_RESUME: usize = 17;
     lazy_static! {
         pub static ref REGEX_SESSIONS_SESSION_ID_RESUME: regex::Regex =
             #[allow(clippy::invalid_regex)]
             regex::Regex::new(r"^/sessions/(?P<session_id>[^/?#]*)/resume$")
                 .expect("Unable to create regex for SESSIONS_SESSION_ID_RESUME");
     }
-    pub(crate) static ID_SESSIONS_SESSION_ID_START: usize = 17;
+    pub(crate) static ID_SESSIONS_SESSION_ID_START: usize = 18;
     lazy_static! {
         pub static ref REGEX_SESSIONS_SESSION_ID_START: regex::Regex =
             #[allow(clippy::invalid_regex)]
             regex::Regex::new(r"^/sessions/(?P<session_id>[^/?#]*)/start$")
                 .expect("Unable to create regex for SESSIONS_SESSION_ID_START");
     }
-    pub(crate) static ID_SESSIONS_SESSION_ID_SUSPEND: usize = 18;
+    pub(crate) static ID_SESSIONS_SESSION_ID_SUSPEND: usize = 19;
     lazy_static! {
         pub static ref REGEX_SESSIONS_SESSION_ID_SUSPEND: regex::Regex =
             #[allow(clippy::invalid_regex)]
             regex::Regex::new(r"^/sessions/(?P<session_id>[^/?#]*)/suspend$")
                 .expect("Unable to create regex for SESSIONS_SESSION_ID_SUSPEND");
     }
-    pub(crate) static ID_SESSIONS_SESSION_ID_SUSPEND_CANCEL: usize = 19;
+    pub(crate) static ID_SESSIONS_SESSION_ID_SUSPEND_CANCEL: usize = 20;
     lazy_static! {
         pub static ref REGEX_SESSIONS_SESSION_ID_SUSPEND_CANCEL: regex::Regex =
             #[allow(clippy::invalid_regex)]
             regex::Regex::new(r"^/sessions/(?P<session_id>[^/?#]*)/suspend/cancel$")
                 .expect("Unable to create regex for SESSIONS_SESSION_ID_SUSPEND_CANCEL");
     }
-    pub(crate) static ID_SESSIONS_SESSION_ID_SUSPENDED_VARIABLES: usize = 20;
+    pub(crate) static ID_SESSIONS_SESSION_ID_SUSPENDED_VARIABLES: usize = 21;
     lazy_static! {
         pub static ref REGEX_SESSIONS_SESSION_ID_SUSPENDED_VARIABLES: regex::Regex =
             #[allow(clippy::invalid_regex)]
             regex::Regex::new(r"^/sessions/(?P<session_id>[^/?#]*)/suspended_variables$")
                 .expect("Unable to create regex for SESSIONS_SESSION_ID_SUSPENDED_VARIABLES");
     }
-    pub(crate) static ID_SHUTDOWN: usize = 21;
-    pub(crate) static ID_STATUS: usize = 22;
-    pub(crate) static ID_SUSPEND: usize = 23;
-    pub(crate) static ID_SUSPEND_STORE: usize = 24;
+    pub(crate) static ID_SHUTDOWN: usize = 22;
+    pub(crate) static ID_STATUS: usize = 23;
+    pub(crate) static ID_SUSPEND: usize = 24;
+    pub(crate) static ID_SUSPEND_STORE: usize = 25;
 }
 
 pub struct MakeService<T, C>
@@ -2445,6 +2453,156 @@ where
                     Ok(response)
                 }
 
+                // ReassignSession - POST /sessions/{session_id}/reassign
+                hyper::Method::POST if path.matched(paths::ID_SESSIONS_SESSION_ID_REASSIGN) => {
+                    // Path parameters
+                    let path: &str = uri.path();
+                    let path_params =
+                    paths::REGEX_SESSIONS_SESSION_ID_REASSIGN
+                    .captures(path)
+                    .unwrap_or_else(||
+                        panic!("Path {} matched RE SESSIONS_SESSION_ID_REASSIGN in set but failed match against \"{}\"", path, paths::REGEX_SESSIONS_SESSION_ID_REASSIGN.as_str())
+                    );
+
+                    let param_session_id = match percent_encoding::percent_decode(path_params["session_id"].as_bytes()).decode_utf8() {
+                    Ok(param_session_id) => match param_session_id.parse::<String>() {
+                        Ok(param_session_id) => param_session_id,
+                        Err(e) => return Ok(Response::builder()
+                                        .status(StatusCode::BAD_REQUEST)
+                                        .body(body_from_string(format!("Couldn't parse path parameter session_id: {e}")))
+                                        .expect("Unable to create Bad Request response for invalid path parameter")),
+                    },
+                    Err(_) => return Ok(Response::builder()
+                                        .status(StatusCode::BAD_REQUEST)
+                                        .body(body_from_string(format!("Couldn't percent-decode path parameter as UTF-8: {}", &path_params["session_id"])))
+                                        .expect("Unable to create Bad Request response for invalid percent decode"))
+                };
+
+                    // Handle body parameters (note that non-required body parameters will ignore garbage
+                    // values, rather than causing a 400 response). Produce warning header and logs for
+                    // any unused fields.
+                    let result = http_body_util::BodyExt::collect(body)
+                        .await
+                        .map(|f| f.to_bytes().to_vec());
+                    match result {
+                        Ok(body) => {
+                            let mut unused_elements: Vec<String> = vec![];
+                            let param_reassign_session: Option<models::ReassignSession> = if !body
+                                .is_empty()
+                            {
+                                let deserializer = &mut serde_json::Deserializer::from_slice(&body);
+                                match serde_ignored::deserialize(deserializer, |path| {
+                                            warn!("Ignoring unknown field in body: {path}");
+                                            unused_elements.push(path.to_string());
+                                    }) {
+                                        Ok(param_reassign_session) => param_reassign_session,
+                                        Err(e) => return Ok(Response::builder()
+                                                        .status(StatusCode::BAD_REQUEST)
+                                                        .body(BoxBody::new(format!("Couldn't parse body parameter ReassignSession - doesn't match schema: {e}")))
+                                                        .expect("Unable to create Bad Request response for invalid body parameter ReassignSession due to schema")),
+                                    }
+                            } else {
+                                None
+                            };
+                            let param_reassign_session = match param_reassign_session {
+                                    Some(param_reassign_session) => param_reassign_session,
+                                    None => return Ok(Response::builder()
+                                                        .status(StatusCode::BAD_REQUEST)
+                                                        .body(BoxBody::new("Missing required body parameter ReassignSession".to_string()))
+                                                        .expect("Unable to create Bad Request response for missing body parameter ReassignSession")),
+                                };
+
+                            let result = api_impl
+                                .reassign_session(
+                                    param_session_id,
+                                    param_reassign_session,
+                                    &context,
+                                )
+                                .await;
+                            let mut response =
+                                Response::new(BoxBody::new(http_body_util::Empty::new()));
+                            response.headers_mut().insert(
+                                HeaderName::from_static("x-span-id"),
+                                HeaderValue::from_str(
+                                    (&context as &dyn Has<XSpanIdString>)
+                                        .get()
+                                        .0
+                                        .clone()
+                                        .as_str(),
+                                )
+                                .expect("Unable to create X-Span-ID header value"),
+                            );
+
+                            if !unused_elements.is_empty() {
+                                response.headers_mut().insert(
+                                    HeaderName::from_static("warning"),
+                                    HeaderValue::from_str(
+                                        format!(
+                                            "Ignoring unknown fields in body: {unused_elements:?}"
+                                        )
+                                        .as_str(),
+                                    )
+                                    .expect("Unable to create Warning header value"),
+                                );
+                            }
+                            match result {
+                                Ok(rsp) => match rsp {
+                                    ReassignSessionResponse::Reassigned(body) => {
+                                        *response.status_mut() = StatusCode::from_u16(200)
+                                            .expect("Unable to turn 200 into a StatusCode");
+                                        response.headers_mut().insert(
+                                            CONTENT_TYPE,
+                                            HeaderValue::from_static("application/json"),
+                                        );
+                                        // JSON Body
+                                        let body = serde_json::to_string(&body)
+                                            .expect("impossible to fail to serialize");
+                                        *response.body_mut() = body_from_string(body);
+                                    }
+                                    ReassignSessionResponse::InvalidRequest(body) => {
+                                        *response.status_mut() = StatusCode::from_u16(400)
+                                            .expect("Unable to turn 400 into a StatusCode");
+                                        response.headers_mut().insert(
+                                            CONTENT_TYPE,
+                                            HeaderValue::from_static("application/json"),
+                                        );
+                                        // JSON Body
+                                        let body = serde_json::to_string(&body)
+                                            .expect("impossible to fail to serialize");
+                                        *response.body_mut() = body_from_string(body);
+                                    }
+                                    ReassignSessionResponse::SessionNotFound => {
+                                        *response.status_mut() = StatusCode::from_u16(404)
+                                            .expect("Unable to turn 404 into a StatusCode");
+                                    }
+                                    ReassignSessionResponse::Unauthorized => {
+                                        *response.status_mut() = StatusCode::from_u16(401)
+                                            .expect("Unable to turn 401 into a StatusCode");
+                                    }
+                                },
+                                Err(_) => {
+                                    // Application code returned an error. This should not happen, as the implementation should
+                                    // return a valid response.
+                                    *response.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+                                    *response.body_mut() =
+                                        body_from_str("An internal error occurred");
+                                }
+                            }
+
+                            Ok(response)
+                        }
+                        Err(e) => Ok(Response::builder()
+                            .status(StatusCode::BAD_REQUEST)
+                            .body(body_from_string(format!(
+                                "Unable to read body: {}",
+                                e.into()
+                            )))
+                            .expect(
+                                "Unable to create Bad Request response due to unable to read body",
+                            )),
+                    }
+                }
+
                 // RestartSession - POST /sessions/{session_id}/restart
                 hyper::Method::POST if path.matched(paths::ID_SESSIONS_SESSION_ID_RESTART) => {
                     // Path parameters
@@ -3144,6 +3302,7 @@ where
                 _ if path.matched(paths::ID_SESSIONS_SESSION_ID_HISTORY) => method_not_allowed(),
                 _ if path.matched(paths::ID_SESSIONS_SESSION_ID_INTERRUPT) => method_not_allowed(),
                 _ if path.matched(paths::ID_SESSIONS_SESSION_ID_KILL) => method_not_allowed(),
+                _ if path.matched(paths::ID_SESSIONS_SESSION_ID_REASSIGN) => method_not_allowed(),
                 _ if path.matched(paths::ID_SESSIONS_SESSION_ID_RESTART) => method_not_allowed(),
                 _ if path.matched(paths::ID_SESSIONS_SESSION_ID_RESTORE) => method_not_allowed(),
                 _ if path.matched(paths::ID_SESSIONS_SESSION_ID_RESUME) => method_not_allowed(),
@@ -3254,6 +3413,10 @@ impl<T> RequestParser<T> for ApiRequestParser {
             // McpWorkspaceChannel - GET /mcp/workspaces/{workspace_id}/channel
             hyper::Method::GET if path.matched(paths::ID_MCP_WORKSPACES_WORKSPACE_ID_CHANNEL) => {
                 Some("McpWorkspaceChannel")
+            }
+            // ReassignSession - POST /sessions/{session_id}/reassign
+            hyper::Method::POST if path.matched(paths::ID_SESSIONS_SESSION_ID_REASSIGN) => {
+                Some("ReassignSession")
             }
             // RestartSession - POST /sessions/{session_id}/restart
             hyper::Method::POST if path.matched(paths::ID_SESSIONS_SESSION_ID_RESTART) => {

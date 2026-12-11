@@ -83,8 +83,8 @@ use kallichore_api::{
 };
 use kallichore_api::{
     CancelSuspendResponse, GetSuspendStoreResponse, GetSuspendedVariablesResponse,
-    RestoreSessionResponse, ResumeSessionResponse, SetServerConfigurationResponse,
-    SuspendAllResponse, SuspendSessionResponse,
+    ReassignSessionResponse, RestoreSessionResponse, ResumeSessionResponse,
+    SetServerConfigurationResponse, SuspendAllResponse, SuspendSessionResponse,
 };
 use kcshared::{
     handshake_protocol::{HandshakeStatus, HandshakeVersion},
@@ -980,7 +980,7 @@ impl<C> Server<C> {
                         let client_alive = client_pid > 1 && process_control::is_running(client_pid);
                         let sessions = { all_sessions.read().unwrap().clone() };
                         if client_alive
-                            || suspend::policy::shutdown_suspend(SuspendReason::Shutdown).is_none()
+                            || suspend::store().is_none()
                             || !Self::unattended(&sessions).await
                         {
                             client_seen = std::time::Instant::now();
@@ -1079,20 +1079,14 @@ impl<C> Server<C> {
         ));
     }
 
-    /// Whether no session is connected and at least one is running.
+    /// Whether no session is connected.
     async fn unattended(sessions: &Vec<KernelSession>) -> bool {
-        let mut running = false;
         for session in sessions {
-            let state = session.state.read().await;
-            if state.connected {
+            if session.state.read().await.connected {
                 return false;
             }
-            running |= !matches!(
-                state.status,
-                models::Status::Exited | models::Status::Uninitialized | models::Status::Suspended
-            );
         }
-        running
+        true
     }
 
     /// Look up a kernel session by its session ID.
@@ -1190,6 +1184,70 @@ impl<C> Server<C> {
         store.acquire(session_id)?;
         store.delete(session_id)?;
         Ok(())
+    }
+
+    /// Give a suspended record to another workspace (store spec 11).
+    fn reassign_record(
+        session_id: &str,
+        req: &models::ReassignSession,
+    ) -> Result<suspend::store::SessionRecord, SuspendError> {
+        let store = suspend::store().ok_or(SuspendError::Disabled)?;
+        let not_suspended = || SuspendError::InvalidState("The session is not suspended".into());
+        if store.load(session_id)?.state != RecordState::Suspended || store.holds(session_id) {
+            return Err(not_suspended());
+        }
+        store.acquire(session_id).map_err(|e| match e {
+            suspend::store::StoreError::InUse { .. } => not_suspended(),
+            e => e.into(),
+        })?;
+        let result = match store.load(session_id) {
+            Ok(r) if r.state == RecordState::Suspended => store
+                .update(session_id, |r| {
+                    r.workspace_id = req.workspace_key.clone();
+                    r.instance_id = store.instance_id.clone();
+                    if let Some(metadata) = &req.client_metadata {
+                        r.client_metadata = Some(metadata.clone());
+                    }
+                })
+                .map_err(SuspendError::from),
+            Ok(_) => Err(not_suspended()),
+            Err(e) => Err(e.into()),
+        };
+        store.release(session_id);
+        result
+    }
+
+    /// Start a fresh kernel for a session this server suspended, deleting its
+    /// snapshot. The session keeps its ID and websocket channels.
+    async fn restart_suspended(
+        &self,
+        session: KernelSession,
+        working_dir: Option<String>,
+        env: Option<Vec<models::VarAction>>,
+    ) -> Result<(), models::StartupError> {
+        let id = session.connection.session_id.clone();
+        if suspend::store().is_some_and(|s| s.load(&id).is_ok()) {
+            Self::delete_snapshot(&id).map_err(|e| Self::suspended_error(&e.to_string()))?;
+        }
+        let mut model = session.model.clone();
+        {
+            let mut state = session.state.write().await;
+            state.suspend_info = None;
+            model.working_directory = working_dir.unwrap_or(state.working_directory.clone());
+        }
+        if let Some(env) = env {
+            model.env = env;
+        }
+        let session = session
+            .relaunch(model)
+            .await
+            .map_err(|e| Self::suspended_error(&e.to_string()))?;
+        {
+            let mut sessions = self.kernel_sessions.write().unwrap();
+            sessions.retain(|s| s.connection.session_id != id);
+            sessions.push(session.clone());
+        }
+        session.start().await.map(|_| ())
     }
 
     fn suspended_error(message: &str) -> models::StartupError {
@@ -1949,22 +2007,28 @@ where
 
         let session = match self.find_session(session_id.clone()) {
             Some(kernel_session) => kernel_session,
+            None if Self::stored_session(&session_id).is_some() => {
+                return Ok(RestartSessionResponse::RestartFailed(
+                    Self::suspended_error(
+                        "The session is suspended by another server; resume it first",
+                    ),
+                ));
+            }
             None => {
                 return Ok(RestartSessionResponse::SessionNotFound);
             }
         };
 
-        {
+        let (status, restoring) = {
             let state = session.state.read().await;
-            if matches!(
-                state.status,
-                models::Status::Suspending | models::Status::Suspended
-            ) || state.restore.is_some()
-            {
-                return Ok(RestartSessionResponse::RestartFailed(Self::suspended_error(
-                    "The session is suspended or restoring; finish or discard the restore before restarting",
-                )));
-            }
+            (state.status, state.restore.is_some())
+        };
+        if status == models::Status::Suspending {
+            return Ok(RestartSessionResponse::RestartFailed(
+                Self::suspended_error(
+                    "The session is being suspended; cancel the suspend before restarting",
+                ),
+            ));
         }
 
         let working_dir = restart_session
@@ -1979,7 +2043,17 @@ where
             .filter(|env| !env.is_empty())
             .cloned();
 
-        match session.restart(working_dir, env_vars).await {
+        // Like a live restart, restarting a suspended or restoring session
+        // discards its saved state
+        let result = if status == models::Status::Suspended {
+            self.restart_suspended(session, working_dir, env_vars).await
+        } else {
+            if restoring {
+                session.restore_finished().await;
+            }
+            session.restart(working_dir, env_vars).await
+        };
+        match result {
             Ok(_) => Ok(RestartSessionResponse::Restarted(serde_json::Value::Null)),
             Err(e) => Ok(RestartSessionResponse::RestartFailed(e)),
         }
@@ -2163,6 +2237,49 @@ where
             Ok(()) => RestoreSessionResponse::Done(serde_json::json!({})),
             Err(e) => RestoreSessionResponse::InvalidRequest(e.to_model()),
         })
+    }
+
+    async fn reassign_session(
+        &self,
+        session_id: String,
+        req: models::ReassignSession,
+        context: &C,
+    ) -> Result<ReassignSessionResponse, ApiError> {
+        info!("reassign_session({})", session_id);
+        if !self.validate_token(context) {
+            return Ok(ReassignSessionResponse::Unauthorized);
+        }
+        let Some(store) = suspend::store() else {
+            return Ok(ReassignSessionResponse::InvalidRequest(
+                SuspendError::Disabled.to_model(),
+            ));
+        };
+        if let Some(session) = self.find_session(session_id.clone()) {
+            if session.state.read().await.status != models::Status::Suspended {
+                return Ok(ReassignSessionResponse::InvalidRequest(
+                    SuspendError::InvalidState("The session is not suspended".into()).to_model(),
+                ));
+            }
+        }
+        if let Err(
+            suspend::store::StoreError::NotFound(_) | suspend::store::StoreError::InvalidId(_),
+        ) = store.load(&session_id)
+        {
+            return Ok(ReassignSessionResponse::SessionNotFound);
+        }
+        match Self::reassign_record(&session_id, &req) {
+            Ok(record) => {
+                // Listings and resume now go by the record
+                self.kernel_sessions
+                    .write()
+                    .unwrap()
+                    .retain(|s| s.connection.session_id != session_id);
+                Ok(ReassignSessionResponse::Reassigned(
+                    suspend::restore::active_session(&record),
+                ))
+            }
+            Err(e) => Ok(ReassignSessionResponse::InvalidRequest(e.to_model())),
+        }
     }
 
     async fn get_suspended_variables(

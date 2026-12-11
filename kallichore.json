@@ -1333,6 +1333,67 @@
           }
         }
       }
+    },
+    "/sessions/{session_id}/reassign": {
+      "post": {
+        "operationId": "reassign-session",
+        "summary": "Give a suspended session to another workspace",
+        "description": "Rewrites the stored record's workspace and client metadata, and sets its instance_id to this server's. Only for suspended sessions that no live supervisor holds.",
+        "security": [
+          "bearerAuth"
+        ],
+        "parameters": [
+          {
+            "name": "session_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Reassigned",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/activeSession"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request (suspend_disabled, invalid_state)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Session not found",
+            "content": {
+              "application/json": {}
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/UnauthorizedError"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/reassignSession"
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -2083,7 +2144,7 @@
           },
           "no_client_grace_seconds": {
             "type": "integer",
-            "description": "With shutdown_action `suspend`: how long the server waits, once no client process is alive and no session is connected, before shutting down as if idle"
+            "description": "With suspend enabled (--suspend-dir): how long the server waits, once no client process is alive and no session is connected, before shutting down as if idle (with its shutdown_action)"
           }
         }
       },
@@ -2712,6 +2773,20 @@
           "suspend": {
             "type": "boolean",
             "description": "Suspend running sessions before exiting (best effort, reason `shutdown`); false stops them. The server's shutdown_action if omitted"
+          }
+        }
+      },
+      "reassignSession": {
+        "type": "object",
+        "description": "A request to give a suspended session to another workspace (adopt)",
+        "properties": {
+          "workspace_key": {
+            "type": "string",
+            "description": "The workspace the session now belongs to, as in newSession.workspace_key; absent or null means no folder"
+          },
+          "client_metadata": {
+            "type": "object",
+            "description": "Replaces the session's client metadata; absent keeps it"
           }
         }
       }
