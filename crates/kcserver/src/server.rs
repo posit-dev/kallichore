@@ -979,14 +979,15 @@ impl<C> Server<C> {
                     _ = grace_tick.tick() => {
                         let client_alive = client_pid > 1 && process_control::is_running(client_pid);
                         let sessions = { all_sessions.read().unwrap().clone() };
+                        let grace = suspend::policy::settings().no_client_grace;
                         if client_alive
+                            || grace.is_zero()
                             || suspend::store().is_none()
                             || !Self::unattended(&sessions).await
                         {
                             client_seen = std::time::Instant::now();
                             continue;
                         }
-                        let grace = suspend::policy::settings().no_client_grace;
                         if client_seen.elapsed() >= grace {
                             log::info!("No client for {:?}; shutting down as if idle", grace);
                             client_seen = std::time::Instant::now();

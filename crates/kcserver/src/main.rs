@@ -240,6 +240,12 @@ struct Args {
     /// stops them, `suspend` suspends them (needs --suspend-dir).
     #[arg(long, default_value = "exit")]
     shutdown_action: kallichore_api::models::ShutdownAction,
+
+    /// With suspend enabled: how many seconds to wait, once no client
+    /// process is alive and no session is connected, before shutting down
+    /// as if idle. 0 never does.
+    #[arg(long, default_value_t = 30)]
+    no_client_grace: u64,
 }
 
 #[derive(Subcommand, Debug)]
@@ -541,6 +547,9 @@ async fn main() {
             log::warn!("--shutdown-action suspend ignored: suspend is not enabled");
         }
     }
+    suspend::policy::update_settings(|s| {
+        s.no_client_grace = std::time::Duration::from_secs(args.no_client_grace)
+    });
 
     // Convert the transport to a server listener
     let server_listener = transport.into_server_listener();
