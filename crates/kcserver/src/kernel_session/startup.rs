@@ -315,21 +315,6 @@ impl StartupCoordinator {
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
 
-        // Kernels that can be suspended ignore SIGTERM, so that a signal sent
-        // to every process (as on Kubernetes) reaches only the supervisor,
-        // which then decides their fate. SIG_IGN survives exec.
-        #[cfg(unix)]
-        if crate::suspend::store().is_some() {
-            // SAFETY: signal() is async-signal-safe.
-            #[allow(unsafe_code)]
-            unsafe {
-                cmd.pre_exec(|| {
-                    libc::signal(libc::SIGTERM, libc::SIG_IGN);
-                    Ok(())
-                });
-            }
-        }
-
         // Spawn the process
         let mut child = match cmd
             .env_remove(MCP_URL_VAR)

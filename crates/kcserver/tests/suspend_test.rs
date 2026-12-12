@@ -1379,25 +1379,6 @@ async fn test_safe_point_timeout() {
 }
 
 #[tokio::test]
-async fn test_kernels_ignore_sigterm() {
-    let Some(python) = python().await else { return };
-    let (_tmp, store) = store_dir();
-    let server = server(&store, &[]).await;
-    let client = server.create_client().await;
-    let id = start_test_kernel(&client, &python, &[]).await;
-    let pid = session(&client, &id).await.process_id.unwrap();
-    // SAFETY: plain kill(2) on a pid we own.
-    #[allow(unsafe_code)]
-    unsafe {
-        libc::kill(pid, libc::SIGTERM);
-    }
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    let s = session(&client, &id).await;
-    assert_eq!(s.status, Status::Idle);
-    assert_eq!(execute(&client, &id, "print(1)").await.trim(), "1");
-}
-
-#[tokio::test]
 async fn test_second_server_cannot_take_a_resuming_session() {
     let Some(python) = python().await else { return };
     let (_tmp, store) = store_dir();
