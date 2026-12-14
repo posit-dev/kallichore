@@ -15,7 +15,7 @@ use kallichore_api::{
     ReassignSessionResponse, RegisterMcpWorkspaceResponse, RestartSessionResponse,
     RestoreSessionResponse, ResumeSessionResponse, ServerStatusResponse,
     SetServerConfigurationResponse, ShutdownServerResponse, StartSessionResponse,
-    SuspendAllResponse, SuspendSessionResponse,
+    SuspendAllResponse, SuspendSessionResponse, UpdateClientMetadataResponse,
 };
 use simple_logger::SimpleLogger;
 use swagger::{AuthData, ContextBuilder, EmptyContext, Push, XSpanIdString};
@@ -178,6 +178,12 @@ enum Operation {
         session_id: String,
         #[clap(value_parser = parse_json::<models::SuspendSession>)]
         suspend_session: models::SuspendSession,
+    },
+    /// Replace a session's client metadata
+    UpdateClientMetadata {
+        session_id: String,
+        #[clap(value_parser = parse_json::<models::UpdateClientMetadata>)]
+        update_client_metadata: models::UpdateClientMetadata,
     },
 }
 
@@ -795,6 +801,31 @@ async fn main() -> Result<()> {
                 }
                 SuspendSessionResponse::SessionNotFound => "SessionNotFound\n".to_string(),
                 SuspendSessionResponse::Unauthorized => "Unauthorized\n".to_string(),
+            }
+        }
+        Operation::UpdateClientMetadata {
+            session_id,
+            update_client_metadata,
+        } => {
+            info!(
+                "Performing a UpdateClientMetadata request on {:?}",
+                (&session_id)
+            );
+
+            let result = client
+                .update_client_metadata(session_id, update_client_metadata)
+                .await?;
+            debug!("Result: {:?}", result);
+
+            match result {
+                UpdateClientMetadataResponse::Updated(body) => {
+                    "Updated\n".to_string() + &serde_json::to_string_pretty(&body)?
+                }
+                UpdateClientMetadataResponse::InvalidRequest(body) => {
+                    "InvalidRequest\n".to_string() + &serde_json::to_string_pretty(&body)?
+                }
+                UpdateClientMetadataResponse::SessionNotFound => "SessionNotFound\n".to_string(),
+                UpdateClientMetadataResponse::Unauthorized => "Unauthorized\n".to_string(),
             }
         }
     };

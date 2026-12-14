@@ -1394,6 +1394,67 @@
           }
         }
       }
+    },
+    "/sessions/{session_id}/client_metadata": {
+      "put": {
+        "operationId": "update-client-metadata",
+        "summary": "Replace a session's client metadata",
+        "description": "Replaces the client metadata of a running session and of its stored suspend record, if it has one. Clients use it to keep the metadata current, as when a notebook is renamed.",
+        "security": [
+          "bearerAuth"
+        ],
+        "parameters": [
+          {
+            "name": "session_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Updated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/activeSession"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request (invalid_state: another server is using the stored record)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Session not found",
+            "content": {
+              "application/json": {}
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/UnauthorizedError"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/updateClientMetadata"
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -2800,6 +2861,19 @@
           "client_metadata": {
             "type": "object",
             "description": "Replaces the session's client metadata; absent keeps it"
+          }
+        }
+      },
+      "updateClientMetadata": {
+        "type": "object",
+        "description": "A request to replace a session's client metadata",
+        "required": [
+          "client_metadata"
+        ],
+        "properties": {
+          "client_metadata": {
+            "type": "object",
+            "description": "The session's new client metadata"
           }
         }
       }

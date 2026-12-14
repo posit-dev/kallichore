@@ -84,6 +84,7 @@ use kallichore_api::{
 use kallichore_api::{
     CancelSuspendResponse, GetSuspendStoreResponse, GetSuspendedVariablesResponse,
     ReassignSessionResponse, RestoreSessionResponse, ResumeSessionResponse,
+    UpdateClientMetadataResponse,
     SetServerConfigurationResponse, SuspendAllResponse, SuspendSessionResponse,
 };
 use kcshared::{
@@ -1245,6 +1246,29 @@ impl<C> Server<C> {
         result
     }
 
+    /// Replace a stored record's client metadata, taking its lock unless this
+    /// server holds it already.
+    fn update_record_metadata(
+        session_id: &str,
+        metadata: &serde_json::Value,
+    ) -> Result<suspend::store::SessionRecord, SuspendError> {
+        let store = suspend::store().ok_or(SuspendError::Disabled)?;
+        let held = store.holds(session_id);
+        store.acquire(session_id).map_err(|e| match e {
+            suspend::store::StoreError::InUse { .. } => {
+                SuspendError::InvalidState("Another server is using the session".into())
+            }
+            e => e.into(),
+        })?;
+        let result = store
+            .update(session_id, |r| r.client_metadata = Some(metadata.clone()))
+            .map_err(SuspendError::from);
+        if !held {
+            store.release(session_id);
+        }
+        result
+    }
+
     /// Start a fresh kernel for a session this server suspended, deleting its
     /// snapshot. The session keeps its ID and websocket channels.
     async fn restart_suspended(
@@ -2307,6 +2331,45 @@ where
                 ))
             }
             Err(e) => Ok(ReassignSessionResponse::InvalidRequest(e.to_model())),
+        }
+    }
+
+    async fn update_client_metadata(
+        &self,
+        session_id: String,
+        req: models::UpdateClientMetadata,
+        context: &C,
+    ) -> Result<UpdateClientMetadataResponse, ApiError> {
+        info!("update_client_metadata({})", session_id);
+        if !self.validate_token(context) {
+            return Ok(UpdateClientMetadataResponse::Unauthorized);
+        }
+        let session = self.find_session(session_id.clone());
+        let stored = suspend::store().is_some_and(|store| store.load(&session_id).is_ok());
+        if session.is_none() && !stored {
+            return Ok(UpdateClientMetadataResponse::SessionNotFound);
+        }
+
+        // The stored record first, so a refusal changes nothing
+        let record = if stored {
+            match Self::update_record_metadata(&session_id, &req.client_metadata) {
+                Ok(record) => Some(record),
+                Err(e) => return Ok(UpdateClientMetadataResponse::InvalidRequest(e.to_model())),
+            }
+        } else {
+            None
+        };
+        match (session, record) {
+            (Some(session), _) => {
+                session.state.write().await.client_metadata = Some(req.client_metadata);
+                Ok(UpdateClientMetadataResponse::Updated(
+                    session.as_active_session().await,
+                ))
+            }
+            (None, Some(record)) => Ok(UpdateClientMetadataResponse::Updated(
+                suspend::restore::active_session(&record),
+            )),
+            (None, None) => Ok(UpdateClientMetadataResponse::SessionNotFound),
         }
     }
 

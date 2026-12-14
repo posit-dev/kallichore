@@ -14,7 +14,7 @@ use kallichore_api::{
     ReassignSessionResponse, RegisterMcpWorkspaceResponse, RestartSessionResponse,
     RestoreSessionResponse, ResumeSessionResponse, ServerStatusResponse,
     SetServerConfigurationResponse, ShutdownServerResponse, StartSessionResponse,
-    SuspendAllResponse, SuspendSessionResponse,
+    SuspendAllResponse, SuspendSessionResponse, UpdateClientMetadataResponse,
 };
 
 // NOTE: Set environment variable RUST_LOG to the name of the executable (or "cargo run") to activate console logging for all loglevels.
@@ -76,6 +76,7 @@ fn main() {
                     "ResumeSession",
                     "StartSession",
                     "SuspendSession",
+                    "UpdateClientMetadata",
                 ])
                 .required(true)
                 .index(1),
@@ -390,6 +391,15 @@ fn main() {
         /* Disabled because there's no example.
         Some("SuspendSession") => {
             let result = rt.block_on(client.suspend_session(
+                  "session_id_example".to_string(),
+                  ???
+            ));
+            info!("{:?} (X-Span-ID: {:?})", result, (client.context() as &dyn Has<XSpanIdString>).get().clone());
+        },
+        */
+        /* Disabled because there's no example.
+        Some("UpdateClientMetadata") => {
+            let result = rt.block_on(client.update_client_metadata(
                   "session_id_example".to_string(),
                   ???
             ));

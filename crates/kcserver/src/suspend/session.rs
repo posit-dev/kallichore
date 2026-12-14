@@ -296,7 +296,7 @@ impl KernelSession {
             instance_id: store.instance_id.clone(),
             client_metadata: existing
                 .as_ref()
-                .map_or(self.model.client_metadata.clone(), |r| {
+                .map_or(state.client_metadata.clone(), |r| {
                     r.client_metadata.clone()
                 }),
             language: launch.language.clone(),

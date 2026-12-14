@@ -107,6 +107,7 @@ use kallichore_api::{
     RegisterMcpWorkspaceResponse, RestartSessionResponse, RestoreSessionResponse,
     ResumeSessionResponse, ServerStatusResponse, SetServerConfigurationResponse,
     ShutdownServerResponse, StartSessionResponse, SuspendAllResponse, SuspendSessionResponse,
+    UpdateClientMetadataResponse,
 };
 use std::error::Error;
 use swagger::ApiError;
@@ -508,6 +509,22 @@ where
             "suspend_session(\"{}\", {:?}) - X-Span-ID: {:?}",
             session_id,
             suspend_session,
+            context.get().0.clone()
+        );
+        Err(ApiError("Api-Error: Operation is NOT implemented".into()))
+    }
+
+    /// Replace a session's client metadata
+    async fn update_client_metadata(
+        &self,
+        session_id: String,
+        update_client_metadata: models::UpdateClientMetadata,
+        context: &C,
+    ) -> Result<UpdateClientMetadataResponse, ApiError> {
+        info!(
+            "update_client_metadata(\"{}\", {:?}) - X-Span-ID: {:?}",
+            session_id,
+            update_client_metadata,
             context.get().0.clone()
         );
         Err(ApiError("Api-Error: Operation is NOT implemented".into()))

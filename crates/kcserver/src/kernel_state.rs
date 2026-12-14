@@ -119,6 +119,9 @@ pub struct KernelState {
 
     /// The message type of the request that last made the kernel busy.
     pub busy_reason: Option<String>,
+
+    /// The client's metadata for the session, which the client can replace.
+    pub client_metadata: Option<serde_json::Value>,
 }
 
 impl KernelState {
@@ -158,6 +161,7 @@ impl KernelState {
             suspend_exit_expected: false,
             suspend_failure: None,
             busy_reason: None,
+            client_metadata: session.client_metadata.clone(),
         }
     }
 

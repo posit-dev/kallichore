@@ -33,6 +33,7 @@ Method | HTTP request | Description
 **resume-session**](default_api.md#resume-session) | **POST** /sessions/{session_id}/resume | Resume a suspended session
 **start-session**](default_api.md#start-session) | **POST** /sessions/{session_id}/start | Start a session
 **suspend-session**](default_api.md#suspend-session) | **POST** /sessions/{session_id}/suspend | Suspend a session
+**update-client-metadata**](default_api.md#update-client-metadata) | **PUT** /sessions/{session_id}/client_metadata | Replace a session's client metadata
 
 
 # **client-heartbeat**
@@ -776,6 +777,34 @@ Name | Type | Description  | Notes
 ### Return type
 
 [**models::SuspendCheck**](suspendCheck.md)
+
+### Authorization
+
+No authorization required
+
+### HTTP request headers
+
+ - **Content-Type**: application/json
+ - **Accept**: application/json
+
+[[Back to top]](#) [[Back to API list]](../README.md#documentation-for-api-endpoints) [[Back to Model list]](../README.md#documentation-for-models) [[Back to README]](../README.md)
+
+# **update-client-metadata**
+> models::ActiveSession update-client-metadata(session_id, update_client_metadata)
+Replace a session's client metadata
+
+Replaces the client metadata of a running session and of its stored suspend record, if it has one. Clients use it to keep the metadata current, as when a notebook is renamed.
+
+### Required Parameters
+
+Name | Type | Description  | Notes
+------------- | ------------- | ------------- | -------------
+  **session_id** | **String**|  | 
+  **update_client_metadata** | [**UpdateClientMetadata**](UpdateClientMetadata.md)|  | 
+
+### Return type
+
+[**models::ActiveSession**](activeSession.md)
 
 ### Authorization
 

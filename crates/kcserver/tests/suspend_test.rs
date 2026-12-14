@@ -30,7 +30,7 @@ use kallichore_api::{
     ApiNoContext, ExecuteCodeResponse, GetServerConfigurationResponse, GetSessionResponse,
     ListSessionsResponse, ReassignSessionResponse, RestoreSessionResponse, ResumeSessionResponse,
     SetServerConfigurationResponse, ShutdownServerResponse, StartSessionResponse,
-    SuspendAllResponse, SuspendSessionResponse,
+    SuspendAllResponse, SuspendSessionResponse, UpdateClientMetadataResponse,
 };
 use kcshared::jupyter_message::{JupyterChannel, JupyterMessage, JupyterMessageHeader};
 use kcshared::websocket_message::WebsocketMessage;
@@ -909,6 +909,75 @@ async fn test_reassign() {
 
     resume(&client, &id, None).await;
     assert_eq!(execute(&client, &id, "print(a)").await.trim(), "7");
+}
+
+async fn update_metadata(
+    client: &Client,
+    id: &str,
+    metadata: serde_json::Value,
+) -> UpdateClientMetadataResponse {
+    client
+        .update_client_metadata(id.to_string(), models::UpdateClientMetadata::new(metadata))
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn test_update_client_metadata() {
+    let Some(python) = python().await else { return };
+    let (_tmp, store) = store_dir();
+    let first = server(&store, &[]).await;
+    let client = first.create_client().await;
+    let id = start_test_kernel(&client, &python, &[]).await;
+
+    match update_metadata(&client, "no-such-session", json!({})).await {
+        UpdateClientMetadataResponse::SessionNotFound => {}
+        other => panic!("unknown: {:?}", other),
+    }
+
+    // A running session's metadata is listed, and kept when it suspends
+    match update_metadata(&client, &id, json!({ "notebook": "renamed.ipynb" })).await {
+        UpdateClientMetadataResponse::Updated(s) => {
+            assert_eq!(s.client_metadata.unwrap()["notebook"], "renamed.ipynb")
+        }
+        other => panic!("running: {:?}", other),
+    }
+    suspend(&client, &id).await;
+    assert_eq!(
+        record(&store, &id)["client_metadata"]["notebook"],
+        "renamed.ipynb"
+    );
+
+    // A suspended session's record changes too
+    match update_metadata(&client, &id, json!({ "notebook": "moved.ipynb" })).await {
+        UpdateClientMetadataResponse::Updated(s) => assert_eq!(s.status, Status::Suspended),
+        other => panic!("suspended: {:?}", other),
+    }
+    assert_eq!(record(&store, &id)["client_metadata"]["notebook"], "moved.ipynb");
+    let ListSessionsResponse::ListOfActiveSessions(listed) = client.list_sessions().await.unwrap();
+    let s = listed.sessions.iter().find(|s| s.session_id == id).unwrap();
+    assert_eq!(s.client_metadata.as_ref().unwrap()["notebook"], "moved.ipynb");
+
+    // A record another live server holds is left alone
+    let lock_path = session_dir(&store, &id).join("lock");
+    let lock = json!({
+        "server_id": "other", "pid": std::process::id(), "host": "elsewhere",
+        "acquired": chrono::Utc::now(), "heartbeat": chrono::Utc::now(),
+    });
+    std::fs::write(&lock_path, lock.to_string()).unwrap();
+    match update_metadata(&client, &id, json!({ "notebook": "theirs.ipynb" })).await {
+        UpdateClientMetadataResponse::InvalidRequest(e) => assert_eq!(e.code, "invalid_state"),
+        other => panic!("held elsewhere: {:?}", other),
+    }
+    assert_eq!(record(&store, &id)["client_metadata"]["notebook"], "moved.ipynb");
+    std::fs::remove_file(&lock_path).unwrap();
+
+    // The resumed session keeps it
+    resume(&client, &id, None).await;
+    assert_eq!(
+        session(&client, &id).await.client_metadata.unwrap()["notebook"],
+        "moved.ipynb"
+    );
 }
 
 async fn restore_action(client: &Client, id: &str, action: RestoreActionAction, names: &[&str]) {

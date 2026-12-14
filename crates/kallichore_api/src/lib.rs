@@ -374,6 +374,19 @@ pub enum SuspendSessionResponse {
     Unauthorized,
 }
 
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
+#[must_use]
+pub enum UpdateClientMetadataResponse {
+    /// Updated
+    Updated(models::ActiveSession),
+    /// Invalid request (invalid_state: another server is using the stored record)
+    InvalidRequest(models::Error),
+    /// Session not found
+    SessionNotFound,
+    /// Unauthorized
+    Unauthorized,
+}
+
 /// API
 #[async_trait]
 #[allow(clippy::too_many_arguments, clippy::ptr_arg)]
@@ -574,6 +587,14 @@ pub trait Api<C: Send + Sync> {
         suspend_session: models::SuspendSession,
         context: &C,
     ) -> Result<SuspendSessionResponse, ApiError>;
+
+    /// Replace a session's client metadata
+    async fn update_client_metadata(
+        &self,
+        session_id: String,
+        update_client_metadata: models::UpdateClientMetadata,
+        context: &C,
+    ) -> Result<UpdateClientMetadataResponse, ApiError>;
 }
 
 /// API where `Context` isn't passed on every API call
@@ -733,6 +754,13 @@ pub trait ApiNoContext<C: Send + Sync> {
         session_id: String,
         suspend_session: models::SuspendSession,
     ) -> Result<SuspendSessionResponse, ApiError>;
+
+    /// Replace a session's client metadata
+    async fn update_client_metadata(
+        &self,
+        session_id: String,
+        update_client_metadata: models::UpdateClientMetadata,
+    ) -> Result<UpdateClientMetadataResponse, ApiError>;
 }
 
 /// Trait to extend an API to make it easy to bind it to a context.
@@ -1020,6 +1048,18 @@ impl<T: Api<C> + Send + Sync, C: Clone + Send + Sync> ApiNoContext<C> for Contex
         let context = self.context().clone();
         self.api()
             .suspend_session(session_id, suspend_session, &context)
+            .await
+    }
+
+    /// Replace a session's client metadata
+    async fn update_client_metadata(
+        &self,
+        session_id: String,
+        update_client_metadata: models::UpdateClientMetadata,
+    ) -> Result<UpdateClientMetadataResponse, ApiError> {
+        let context = self.context().clone();
+        self.api()
+            .update_client_metadata(session_id, update_client_metadata, &context)
             .await
     }
 }

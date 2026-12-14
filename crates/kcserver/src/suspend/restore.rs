@@ -89,6 +89,7 @@ impl KernelSession {
             state.working_directory = model.working_directory.clone();
             state.input_prompt = model.input_prompt.clone();
             state.continuation_prompt = model.continuation_prompt.clone();
+            state.client_metadata = model.client_metadata.clone();
         }
         Ok(KernelSession {
             argv: model.argv.clone(),

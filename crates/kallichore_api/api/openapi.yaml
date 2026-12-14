@@ -917,6 +917,49 @@ paths:
           description: Unauthorized
       security: []
       summary: Give a suspended session to another workspace
+  /sessions/{session_id}/client_metadata:
+    put:
+      description: "Replaces the client metadata of a running session and of its stored\
+        \ suspend record, if it has one. Clients use it to keep the metadata current,\
+        \ as when a notebook is renamed."
+      operationId: update-client-metadata
+      parameters:
+      - explode: false
+        in: path
+        name: session_id
+        required: true
+        schema:
+          type: string
+        style: simple
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/updateClientMetadata"
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/activeSession"
+          description: Updated
+        "400":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/error"
+          description: "Invalid request (invalid_state: another server is using the\
+            \ stored record)"
+        "404":
+          content:
+            application/json: {}
+          description: Session not found
+        "401":
+          content: {}
+          description: Unauthorized
+      security: []
+      summary: Replace a session's client metadata
 components:
   responses:
     UnauthorizedError:
@@ -2619,6 +2662,15 @@ components:
         client_metadata:
           description: Replaces the session's client metadata; absent keeps it
           type: object
+      type: object
+    updateClientMetadata:
+      description: A request to replace a session's client metadata
+      properties:
+        client_metadata:
+          description: The session's new client metadata
+          type: object
+      required:
+      - client_metadata
       type: object
     new_session_200_response:
       example:

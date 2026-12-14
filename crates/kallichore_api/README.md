@@ -14,7 +14,7 @@ To see how to make this your own, look here:
 [README]((https://openapi-generator.tech))
 
 - API version: 1.0.0
-- Build date: 2026-12-14T09:33:31.417626-08:00[America/Los_Angeles]
+- Build date: 2026-12-14T11:49:14.771853-08:00[America/Los_Angeles]
 - Generator version: 7.17.0
 
 For more information, please visit [https://posit.co](https://posit.co)
@@ -170,6 +170,7 @@ Method | HTTP request | Description
 [**resume-session**](docs/default_api.md#resume-session) | **POST** /sessions/{session_id}/resume | Resume a suspended session
 [**start-session**](docs/default_api.md#start-session) | **POST** /sessions/{session_id}/start | Start a session
 [**suspend-session**](docs/default_api.md#suspend-session) | **POST** /sessions/{session_id}/suspend | Suspend a session
+[**update-client-metadata**](docs/default_api.md#update-client-metadata) | **PUT** /sessions/{session_id}/client_metadata | Replace a session's client metadata
 
 
 ## Documentation For Models
@@ -228,6 +229,7 @@ Method | HTTP request | Description
  - [SuspendSession](docs/SuspendSession.md)
  - [SuspendStore](docs/SuspendStore.md)
  - [UnserializableAction](docs/UnserializableAction.md)
+ - [UpdateClientMetadata](docs/UpdateClientMetadata.md)
  - [VarAction](docs/VarAction.md)
  - [VarActionType](docs/VarActionType.md)
 

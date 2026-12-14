@@ -598,7 +598,7 @@ impl KernelSession {
                 .suspend_info
                 .as_ref()
                 .and_then(|_| crate::suspend::store()?.instance_id.clone()),
-            client_metadata: self.model.client_metadata.clone(),
+            client_metadata: state.client_metadata.clone(),
             suspend: state.suspend_info.clone(),
             restore: state.restore.clone(),
         }
