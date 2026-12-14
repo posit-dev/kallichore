@@ -227,7 +227,8 @@ struct Args {
     #[arg(long)]
     suspend_dir: Option<PathBuf>,
 
-    /// The most bytes the suspend directory may hold. Defaults to 5 GiB.
+    /// The most bytes the suspend directory may hold; 0 means no limit.
+    /// Defaults to 5 GiB.
     #[arg(long, default_value_t = 5 * 1024 * 1024 * 1024)]
     suspend_max_size: u64,
 

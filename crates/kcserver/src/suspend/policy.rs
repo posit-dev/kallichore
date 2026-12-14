@@ -242,6 +242,13 @@ async fn finish(run: Running) {
         tokio::time::sleep(Duration::from_secs(1)).await;
     } else {
         log::info!("Shutting down {} running sessions", running.len());
+        // A session resumed from a snapshot has moved on from it, so the
+        // snapshot must not be resumed again
+        for session in &running {
+            if session.state.read().await.restore.is_some() {
+                session.restore_finished().await;
+            }
+        }
         futures::future::join_all(running.iter().map(|s| s.stop_kernel())).await;
     }
     if let Some(f) = BEFORE_EXIT.lock().unwrap().take() {

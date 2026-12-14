@@ -22,7 +22,7 @@ use kcshared::{
 use serde_json::json;
 use tokio::sync::Notify;
 
-use super::store::{dir_size, free_disk_bytes, RecordState, SessionRecord};
+use super::store::{dir_size, disk_space, RecordState, SessionRecord};
 use super::{blocker, store, SuspendError};
 use crate::kernel_session::{make_message_id, KernelSession};
 use crate::kernel_state::KernelState;
@@ -33,6 +33,7 @@ const STALL_TIMEOUT: Duration = Duration::from_secs(300);
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(30);
 const EXIT_TIMEOUT: Duration = Duration::from_secs(10);
 const SIZE_POLL: Duration = Duration::from_secs(5);
+const NO_ROOM: &str = "The session does not fit in the space left for suspended sessions";
 
 /// Whether the kernel can be suspended at all: it advertises the feature and
 /// we started it (adopted kernels cannot be restarted).
@@ -148,7 +149,7 @@ impl KernelSession {
 
         let used = store.used_bytes();
         let max_bytes = store.max_bytes();
-        if used + estimate > max_bytes {
+        if max_bytes > 0 && used + estimate > max_bytes {
             check.blockers.push(blocker(
                 "cache_full",
                 format!(
@@ -159,10 +160,22 @@ impl KernelSession {
                 ),
             ));
         }
-        if free_disk_bytes(store.root()) < estimate + estimate / 20 {
+        if let Some(disk) =
+            disk_space(store.root()).filter(|d| d.free_bytes < estimate + estimate / 20)
+        {
             check.blockers.push(blocker(
                 "disk_full",
-                "There is not enough free disk space to suspend the session",
+                format!(
+                    "The session needs about {} bytes but {} has {} bytes {}",
+                    estimate,
+                    disk.source,
+                    disk.free_bytes,
+                    if disk.quota {
+                        "left in the disk quota"
+                    } else {
+                        "free"
+                    }
+                ),
             ));
         }
         Ok(check)
@@ -208,7 +221,7 @@ impl KernelSession {
                 return Err(e);
             }
         };
-        let budget = store.max_bytes().saturating_sub(store.used_bytes());
+        let budget = store.budget();
         let unserializable = unserializable_of(req);
         let session = self.clone();
         tokio::spawn(async move {
@@ -316,7 +329,7 @@ impl KernelSession {
     async fn run_suspend(
         self,
         record: SessionRecord,
-        budget: u64,
+        budget: Option<(u64, &'static str)>,
         unserializable: &'static str,
         cancel: Arc<Notify>,
     ) {
@@ -342,7 +355,7 @@ impl KernelSession {
     async fn watch_suspend(
         &self,
         dir: &Path,
-        budget: u64,
+        budget: Option<(u64, &'static str)>,
         unserializable: &str,
         cancel: Arc<Notify>,
     ) -> Result<serde_json::Value, SuspendFailure> {
@@ -351,7 +364,7 @@ impl KernelSession {
                 "suspend_request",
                 json!({
                     "version": 1, "action": "start", "path": dir,
-                    "max_bytes": budget, "unserializable": unserializable,
+                    "max_bytes": budget.map(|(bytes, _)| bytes), "unserializable": unserializable,
                 }),
             )
             .await
@@ -399,10 +412,12 @@ impl KernelSession {
                                     .unwrap_or_else(|| failure("The suspend was cancelled", vec![])))
                             }
                             _ => {
-                                break Err(failure(
-                                    content["error"].as_str().unwrap_or("The kernel failed to suspend"),
-                                    blockers_of(content),
-                                ))
+                                let error = content["error"].as_str().unwrap_or("The kernel failed to suspend");
+                                let mut blockers = blockers_of(content);
+                                if let Some((_, kind)) = budget.filter(|_| blockers.is_empty() && error == "max_bytes_exceeded") {
+                                    blockers.push(blocker(kind, NO_ROOM));
+                                }
+                                break Err(failure(error, blockers))
                             }
                         },
                         _ => {}
@@ -432,11 +447,8 @@ impl KernelSession {
                             "The kernel did not start saving",
                             vec![blocker("busy", "The session is busy")],
                         ))
-                    } else if size > budget {
-                        Some(failure(
-                            "max_bytes_exceeded",
-                            vec![blocker("cache_full", "The session does not fit in the suspend cache")],
-                        ))
+                    } else if let Some((_, kind)) = budget.filter(|(bytes, _)| size > *bytes) {
+                        Some(failure("max_bytes_exceeded", vec![blocker(kind, NO_ROOM)]))
                     } else if now - last_activity > STALL_TIMEOUT {
                         Some(failure("The suspend stalled", vec![]))
                     } else {

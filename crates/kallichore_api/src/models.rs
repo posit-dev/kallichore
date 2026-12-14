@@ -7738,7 +7738,7 @@ pub struct ServerConfiguration {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub shutdown_action: Option<models::ShutdownAction>,
 
-    /// The most bytes the suspend store may hold
+    /// The most bytes the suspend store may hold; 0 means no limit
     #[serde(rename = "suspend_max_bytes")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub suspend_max_bytes: Option<i64>,
@@ -12051,11 +12051,24 @@ pub struct SuspendStore {
     #[serde(rename = "used_bytes")]
     pub used_bytes: i64,
 
+    /// The most bytes the store may hold; 0 means no limit
     #[serde(rename = "max_bytes")]
     pub max_bytes: i64,
 
+    /// The bytes the store can still write: the lesser of the free space on its disk and what is left of the user's disk quota. Absent when it cannot be determined
     #[serde(rename = "free_disk_bytes")]
-    pub free_disk_bytes: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub free_disk_bytes: Option<i64>,
+
+    /// The device or file system that holds the store
+    #[serde(rename = "free_disk_source")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub free_disk_source: Option<String>,
+
+    /// Whether free_disk_bytes is what is left of the user's disk quota, rather than the free space on the disk
+    #[serde(rename = "free_disk_quota")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub free_disk_quota: Option<bool>,
 
     #[serde(rename = "session_count")]
     pub session_count: i32,
@@ -12063,18 +12076,14 @@ pub struct SuspendStore {
 
 impl SuspendStore {
     #[allow(clippy::new_without_default)]
-    pub fn new(
-        path: String,
-        used_bytes: i64,
-        max_bytes: i64,
-        free_disk_bytes: i64,
-        session_count: i32,
-    ) -> SuspendStore {
+    pub fn new(path: String, used_bytes: i64, max_bytes: i64, session_count: i32) -> SuspendStore {
         SuspendStore {
             path,
             used_bytes,
             max_bytes,
-            free_disk_bytes,
+            free_disk_bytes: None,
+            free_disk_source: None,
+            free_disk_quota: None,
             session_count,
         }
     }
@@ -12092,8 +12101,15 @@ impl std::fmt::Display for SuspendStore {
             Some(self.used_bytes.to_string()),
             Some("max_bytes".to_string()),
             Some(self.max_bytes.to_string()),
-            Some("free_disk_bytes".to_string()),
-            Some(self.free_disk_bytes.to_string()),
+            self.free_disk_bytes.as_ref().map(|free_disk_bytes| {
+                ["free_disk_bytes".to_string(), free_disk_bytes.to_string()].join(",")
+            }),
+            self.free_disk_source.as_ref().map(|free_disk_source| {
+                ["free_disk_source".to_string(), free_disk_source.to_string()].join(",")
+            }),
+            self.free_disk_quota.as_ref().map(|free_disk_quota| {
+                ["free_disk_quota".to_string(), free_disk_quota.to_string()].join(",")
+            }),
             Some("session_count".to_string()),
             Some(self.session_count.to_string()),
         ];
@@ -12121,6 +12137,8 @@ impl std::str::FromStr for SuspendStore {
             pub used_bytes: Vec<i64>,
             pub max_bytes: Vec<i64>,
             pub free_disk_bytes: Vec<i64>,
+            pub free_disk_source: Vec<String>,
+            pub free_disk_quota: Vec<bool>,
             pub session_count: Vec<i32>,
         }
 
@@ -12160,6 +12178,14 @@ impl std::str::FromStr for SuspendStore {
                         <i64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
                     ),
                     #[allow(clippy::redundant_clone)]
+                    "free_disk_source" => intermediate_rep.free_disk_source.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "free_disk_quota" => intermediate_rep.free_disk_quota.push(
+                        <bool as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
                     "session_count" => intermediate_rep.session_count.push(
                         <i32 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
                     ),
@@ -12192,11 +12218,9 @@ impl std::str::FromStr for SuspendStore {
                 .into_iter()
                 .next()
                 .ok_or_else(|| "max_bytes missing in SuspendStore".to_string())?,
-            free_disk_bytes: intermediate_rep
-                .free_disk_bytes
-                .into_iter()
-                .next()
-                .ok_or_else(|| "free_disk_bytes missing in SuspendStore".to_string())?,
+            free_disk_bytes: intermediate_rep.free_disk_bytes.into_iter().next(),
+            free_disk_source: intermediate_rep.free_disk_source.into_iter().next(),
+            free_disk_quota: intermediate_rep.free_disk_quota.into_iter().next(),
             session_count: intermediate_rep
                 .session_count
                 .into_iter()

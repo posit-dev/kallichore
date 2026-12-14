@@ -550,8 +550,23 @@ impl SuspendStore {
             .sum()
     }
 
+    /// The most bytes the store may hold; 0 means no limit.
     pub fn max_bytes(&self) -> u64 {
         self.max_bytes.load(Ordering::Relaxed)
+    }
+
+    /// The bytes one more suspend may write, and the blocker kind for the
+    /// limit that sets it (`cache_full` or `disk_full`); `None` when
+    /// nothing limits it.
+    pub fn budget(&self) -> Option<(u64, &'static str)> {
+        let max_bytes = self.max_bytes();
+        let cache =
+            (max_bytes > 0).then(|| (max_bytes.saturating_sub(self.used_bytes()), "cache_full"));
+        let disk = disk_space(&self.root).map(|d| (d.free_bytes, "disk_full"));
+        cache
+            .into_iter()
+            .chain(disk)
+            .min_by_key(|(bytes, _)| *bytes)
     }
 
     pub fn set_max_bytes(&self, max_bytes: u64) {
@@ -560,11 +575,14 @@ impl SuspendStore {
 
     pub fn status(&self) -> models::SuspendStore {
         let records = self.list();
+        let disk = disk_space(&self.root);
         models::SuspendStore {
             path: self.root.to_string_lossy().to_string(),
             used_bytes: self.used_bytes() as i64,
             max_bytes: self.max_bytes() as i64,
-            free_disk_bytes: free_disk_bytes(&self.root) as i64,
+            free_disk_bytes: disk.as_ref().map(|d| d.free_bytes as i64),
+            free_disk_source: disk.as_ref().map(|d| d.source.clone()),
+            free_disk_quota: disk.map(|d| d.quota),
             session_count: records.len() as i32,
         }
     }
@@ -661,41 +679,179 @@ pub fn dir_size(path: &Path) -> u64 {
         .sum()
 }
 
+/// The space a store can still write to, and what limits it.
+pub struct DiskSpace {
+    /// The bytes that can still be written
+    pub free_bytes: u64,
+    /// The device or file system that holds the store
+    pub source: String,
+    /// Whether `free_bytes` is what is left of the user's disk quota
+    pub quota: bool,
+}
+
+/// The space that `path` can still use: the lesser of the free space on its
+/// disk and what is left of the user's disk quota. `None` when the file
+/// system doesn't say.
 #[allow(unsafe_code, trivial_numeric_casts)]
-pub fn free_disk_bytes(path: &Path) -> u64 {
+pub fn disk_space(path: &Path) -> Option<DiskSpace> {
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
-        let Ok(c_path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
-            return 0;
-        };
+        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
         let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
         // SAFETY: c_path is a valid C string and stat is a valid out pointer.
-        if unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) } != 0 {
-            return 0;
+        if unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) } != 0 || stat.f_blocks == 0 {
+            return None;
         }
-        stat.f_bavail as u64 * stat.f_frsize as u64
+        let free = stat.f_bavail as u64 * stat.f_frsize as u64;
+        let source = mount_source(path).unwrap_or_else(|| path.display().to_string());
+        #[cfg(target_os = "linux")]
+        if let Some(left) = quota_left(&source).filter(|left| *left < free) {
+            return Some(DiskSpace {
+                free_bytes: left,
+                source,
+                quota: true,
+            });
+        }
+        Some(DiskSpace {
+            free_bytes: free,
+            source,
+            quota: false,
+        })
     }
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
         use windows::core::PCWSTR;
-        use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+        use windows::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetVolumePathNameW};
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-        let mut free = 0u64;
-        // SAFETY: wide is NUL-terminated and free is a valid out pointer.
-        match unsafe {
+        // The space available to this user is net of any quota
+        let (mut available, mut free) = (0u64, 0u64);
+        // SAFETY: wide is NUL-terminated and the out pointers are valid.
+        unsafe {
             GetDiskFreeSpaceExW(
                 PCWSTR(wide.as_ptr()),
+                Some(std::ptr::addr_of_mut!(available)),
+                None,
                 Some(std::ptr::addr_of_mut!(free)),
-                None,
-                None,
             )
-        } {
-            Ok(_) => free,
-            Err(_) => 0,
+        }
+        .ok()?;
+        let mut volume = [0u16; 261];
+        // SAFETY: wide is NUL-terminated and volume is a valid buffer.
+        let source = match unsafe { GetVolumePathNameW(PCWSTR(wide.as_ptr()), &mut volume) } {
+            Ok(_) => {
+                let len = volume.iter().position(|&c| c == 0).unwrap_or(volume.len());
+                String::from_utf16_lossy(&volume[..len])
+            }
+            Err(_) => path.display().to_string(),
+        };
+        Some(DiskSpace {
+            free_bytes: available,
+            source,
+            quota: available < free,
+        })
+    }
+}
+
+/// The device or file system mounted where `path` is.
+#[cfg(target_os = "linux")]
+fn mount_source(path: &Path) -> Option<String> {
+    let path = fs::canonicalize(path).ok()?;
+    let info = fs::read_to_string("/proc/self/mountinfo").ok()?;
+    // Fields: id parent major:minor root mount-point options ... - type source options.
+    // Of equally long mount points the last mounted is the one in use.
+    info.lines()
+        .filter_map(|line| {
+            let (mount, fs) = line.split_once(" - ")?;
+            let mount_point = PathBuf::from(unescape_mount(mount.split(' ').nth(4)?));
+            let source = fs.split(' ').nth(1)?;
+            path.starts_with(&mount_point)
+                .then(|| (mount_point.as_os_str().len(), unescape_mount(source)))
+        })
+        .max_by_key(|(len, _)| *len)
+        .map(|(_, source)| source)
+}
+
+/// Decode the octal escapes (such as `\040` for a space) in a mountinfo field.
+#[cfg(target_os = "linux")]
+fn unescape_mount(field: &str) -> String {
+    let bytes = field.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let code = bytes
+            .get(i + 1..i + 4)
+            .filter(|_| bytes[i] == b'\\')
+            .and_then(|d| std::str::from_utf8(d).ok())
+            .and_then(|d| u8::from_str_radix(d, 8).ok());
+        match code {
+            Some(c) => {
+                out.push(c);
+                i += 4;
+            }
+            None => {
+                out.push(bytes[i]);
+                i += 1;
+            }
         }
     }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn mount_source(path: &Path) -> Option<String> {
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: c_path is a valid C string and stat is a valid out pointer.
+    if unsafe { libc::statfs(c_path.as_ptr(), &mut stat) } != 0 {
+        return None;
+    }
+    // SAFETY: statfs fills f_mntfromname with a NUL-terminated string.
+    let name = unsafe { std::ffi::CStr::from_ptr(stat.f_mntfromname.as_ptr()) };
+    Some(name.to_string_lossy().into_owned())
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn mount_source(_path: &Path) -> Option<String> {
+    None
+}
+
+/// What is left of the user's block quota on a block device, if they have one.
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn quota_left(device: &str) -> Option<u64> {
+    const Q_GETQUOTA: u32 = 0x800007;
+    const USRQUOTA: u32 = 0;
+    const QIF_BLIMITS: u32 = 1;
+    const QIF_SPACE: u32 = 4;
+    // Quotas of network file systems are kept on their servers
+    if !device.starts_with('/') {
+        return None;
+    }
+    let device = std::ffi::CString::new(device).ok()?;
+    let mut quota: libc::dqblk = unsafe { std::mem::zeroed() };
+    // SAFETY: device is a valid C string and quota is a valid out pointer.
+    let found = unsafe {
+        libc::quotactl(
+            ((Q_GETQUOTA << 8) | USRQUOTA) as libc::c_int,
+            device.as_ptr(),
+            libc::getuid() as libc::c_int,
+            std::ptr::addr_of_mut!(quota).cast(),
+        )
+    } == 0;
+    if !found || quota.dqb_valid & (QIF_BLIMITS | QIF_SPACE) != QIF_BLIMITS | QIF_SPACE {
+        return None;
+    }
+    // Limits are in 1 KiB blocks; writes stop at the lower one (the soft
+    // limit, once its grace period ends)
+    let limit = [quota.dqb_bsoftlimit, quota.dqb_bhardlimit]
+        .into_iter()
+        .filter(|l| *l > 0)
+        .min()?;
+    Some((limit * 1024).saturating_sub(quota.dqb_curspace))
 }
 
 #[allow(unsafe_code)]
@@ -713,5 +869,22 @@ fn hostname() -> String {
     #[cfg(windows)]
     {
         std::env::var("COMPUTERNAME").unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disk_space_names_its_source() {
+        let space = disk_space(&std::env::temp_dir()).expect("temp dir has disk space");
+        assert!(!space.source.is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn unescapes_mountinfo_fields() {
+        assert_eq!(unescape_mount(r"/mnt/my\040disk\\x"), r"/mnt/my disk\\x");
     }
 }

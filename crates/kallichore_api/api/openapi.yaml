@@ -1915,7 +1915,7 @@ components:
         shutdown_action:
           $ref: "#/components/schemas/shutdownAction"
         suspend_max_bytes:
-          description: The most bytes the suspend store may hold
+          description: The most bytes the suspend store may hold; 0 means no limit
           format: int64
           type: integer
         suspend_expire_days:
@@ -2554,7 +2554,9 @@ components:
         used_bytes: 0
         session_count: 5
         free_disk_bytes: 1
+        free_disk_source: free_disk_source
         max_bytes: 6
+        free_disk_quota: true
       properties:
         path:
           type: string
@@ -2562,15 +2564,25 @@ components:
           format: int64
           type: integer
         max_bytes:
+          description: The most bytes the store may hold; 0 means no limit
           format: int64
           type: integer
         free_disk_bytes:
+          description: "The bytes the store can still write: the lesser of the free\
+            \ space on its disk and what is left of the user's disk quota. Absent\
+            \ when it cannot be determined"
           format: int64
           type: integer
+        free_disk_source:
+          description: The device or file system that holds the store
+          type: string
+        free_disk_quota:
+          description: "Whether free_disk_bytes is what is left of the user's disk\
+            \ quota, rather than the free space on the disk"
+          type: boolean
         session_count:
           type: integer
       required:
-      - free_disk_bytes
       - max_bytes
       - path
       - session_count

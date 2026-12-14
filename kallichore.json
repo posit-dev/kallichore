@@ -2133,7 +2133,7 @@
           "suspend_max_bytes": {
             "type": "integer",
             "format": "int64",
-            "description": "The most bytes the suspend store may hold"
+            "description": "The most bytes the suspend store may hold; 0 means no limit"
           },
           "suspend_expire_days": {
             "type": "integer",
@@ -2740,11 +2740,21 @@
           },
           "max_bytes": {
             "type": "integer",
-            "format": "int64"
+            "format": "int64",
+            "description": "The most bytes the store may hold; 0 means no limit"
           },
           "free_disk_bytes": {
             "type": "integer",
-            "format": "int64"
+            "format": "int64",
+            "description": "The bytes the store can still write: the lesser of the free space on its disk and what is left of the user's disk quota. Absent when it cannot be determined"
+          },
+          "free_disk_source": {
+            "type": "string",
+            "description": "The device or file system that holds the store"
+          },
+          "free_disk_quota": {
+            "type": "boolean",
+            "description": "Whether free_disk_bytes is what is left of the user's disk quota, rather than the free space on the disk"
           },
           "session_count": {
             "type": "integer"
@@ -2754,7 +2764,6 @@
           "path",
           "used_bytes",
           "max_bytes",
-          "free_disk_bytes",
           "session_count"
         ]
       },
