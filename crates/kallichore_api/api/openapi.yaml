@@ -1894,6 +1894,7 @@ components:
         suspend_max_bytes: 1
         resource_include_children: true
         log_level: trace
+        suspend_dir: suspend_dir
         idle_shutdown_hours: 0
         suspend_expire_days: 5
       properties:
@@ -1918,6 +1919,10 @@ components:
           description: The most bytes the suspend store may hold; 0 means no limit
           format: int64
           type: integer
+        suspend_dir:
+          description: The directory that holds suspended sessions. Changing it is
+            refused while a session is being suspended or resumed
+          type: string
         suspend_expire_days:
           description: Days after which suspended sessions are deleted; 0 means never
           type: integer

@@ -272,6 +272,53 @@ async fn test_resume_in_another_server() {
 }
 
 #[tokio::test]
+async fn test_relocate_store() {
+    let Some(python) = python().await else { return };
+    let (tmp, store) = store_dir();
+    let server = server(&store, &[]).await;
+    let client = server.create_client().await;
+    let moved = start_test_kernel(&client, &python, &[]).await;
+    let left = start_test_kernel(&client, &python, &[]).await;
+    execute(&client, &moved, "x = 'moved'").await;
+    suspend(&client, &moved).await;
+    suspend(&client, &left).await;
+
+    // Move one session to a new store, as a client does, then switch to it
+    let new_store = tmp.path().join("new");
+    std::fs::create_dir_all(new_store.join("sessions")).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&new_store, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    std::fs::rename(session_dir(&store, &moved), session_dir(&new_store, &moved)).unwrap();
+    let mut config = models::ServerConfiguration::new();
+    config.suspend_dir = Some(new_store.to_str().unwrap().to_string());
+    match client.set_server_configuration(config).await.unwrap() {
+        SetServerConfigurationResponse::ConfigurationUpdated(_) => {}
+        other => panic!("{:?}", other),
+    }
+    match client.get_server_configuration().await.unwrap() {
+        GetServerConfigurationResponse::TheCurrentServerConfiguration(c) => {
+            assert_eq!(c.suspend_dir.as_deref(), new_store.to_str())
+        }
+        other => panic!("{:?}", other),
+    }
+
+    // The session left behind is forgotten; the moved one resumes
+    let ListSessionsResponse::ListOfActiveSessions(listed) = client.list_sessions().await.unwrap();
+    let ids: Vec<_> = listed
+        .sessions
+        .iter()
+        .map(|s| s.session_id.clone())
+        .collect();
+    assert_eq!(ids, vec![moved.clone()]);
+    resume(&client, &moved, None).await;
+    assert_eq!(execute(&client, &moved, "print(x)").await.trim(), "moved");
+    assert!(session_dir(&store, &left).exists());
+}
+
+#[tokio::test]
 async fn test_cancel_suspend() {
     let Some(python) = python().await else { return };
     let (_tmp, store) = store_dir();

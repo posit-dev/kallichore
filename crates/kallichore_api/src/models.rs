@@ -7743,6 +7743,11 @@ pub struct ServerConfiguration {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub suspend_max_bytes: Option<i64>,
 
+    /// The directory that holds suspended sessions. Changing it is refused while a session is being suspended or resumed
+    #[serde(rename = "suspend_dir")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suspend_dir: Option<String>,
+
     /// Days after which suspended sessions are deleted; 0 means never
     #[serde(rename = "suspend_expire_days")]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -7768,6 +7773,7 @@ impl ServerConfiguration {
             log_level: None,
             shutdown_action: None,
             suspend_max_bytes: None,
+            suspend_dir: None,
             suspend_expire_days: None,
             suspend_unserializable: None,
             no_client_grace_seconds: None,
@@ -7817,6 +7823,9 @@ impl std::fmt::Display for ServerConfiguration {
                 ]
                 .join(",")
             }),
+            self.suspend_dir
+                .as_ref()
+                .map(|suspend_dir| ["suspend_dir".to_string(), suspend_dir.to_string()].join(",")),
             self.suspend_expire_days
                 .as_ref()
                 .map(|suspend_expire_days| {
@@ -7863,6 +7872,7 @@ impl std::str::FromStr for ServerConfiguration {
             pub log_level: Vec<models::ServerConfigurationLogLevel>,
             pub shutdown_action: Vec<models::ShutdownAction>,
             pub suspend_max_bytes: Vec<i64>,
+            pub suspend_dir: Vec<String>,
             pub suspend_expire_days: Vec<i32>,
             pub suspend_unserializable: Vec<models::UnserializableAction>,
             pub no_client_grace_seconds: Vec<i32>,
@@ -7916,6 +7926,10 @@ impl std::str::FromStr for ServerConfiguration {
                         <i64 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
                     ),
                     #[allow(clippy::redundant_clone)]
+                    "suspend_dir" => intermediate_rep.suspend_dir.push(
+                        <String as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
                     "suspend_expire_days" => intermediate_rep.suspend_expire_days.push(
                         <i32 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
                     ),
@@ -7954,6 +7968,7 @@ impl std::str::FromStr for ServerConfiguration {
             log_level: intermediate_rep.log_level.into_iter().next(),
             shutdown_action: intermediate_rep.shutdown_action.into_iter().next(),
             suspend_max_bytes: intermediate_rep.suspend_max_bytes.into_iter().next(),
+            suspend_dir: intermediate_rep.suspend_dir.into_iter().next(),
             suspend_expire_days: intermediate_rep.suspend_expire_days.into_iter().next(),
             suspend_unserializable: intermediate_rep.suspend_unserializable.into_iter().next(),
             no_client_grace_seconds: intermediate_rep.no_client_grace_seconds.into_iter().next(),

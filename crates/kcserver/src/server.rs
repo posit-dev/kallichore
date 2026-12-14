@@ -1123,12 +1123,12 @@ impl<C> Server<C> {
             message: message.to_string(),
             details: None,
         };
-        let store = suspend::store();
         let needs_store = config.shutdown_action == Some(models::ShutdownAction::Suspend)
             || config.suspend_max_bytes.is_some()
+            || config.suspend_dir.is_some()
             || config.suspend_expire_days.is_some()
             || config.suspend_unserializable.is_some();
-        if needs_store && store.is_none() {
+        if needs_store && suspend::store().is_none() {
             return Err(SuspendError::Disabled.to_model());
         }
         let max_bytes = config
@@ -1146,8 +1146,11 @@ impl<C> Server<C> {
             .map(u64::try_from)
             .transpose()
             .map_err(|_| invalid("no_client_grace_seconds must be non-negative"))?;
+        if let Some(dir) = &config.suspend_dir {
+            suspend::relocate(PathBuf::from(dir)).map_err(|e| e.to_model())?;
+        }
 
-        if let (Some(store), Some(max_bytes)) = (store, max_bytes) {
+        if let (Some(store), Some(max_bytes)) = (suspend::store(), max_bytes) {
             store.set_max_bytes(max_bytes);
         }
         suspend::policy::update_settings(|s| {
@@ -1165,6 +1168,30 @@ impl<C> Server<C> {
             }
         });
         Ok(())
+    }
+
+    /// Forget the suspended sessions whose snapshots are not in the store,
+    /// as after the store moves.
+    async fn forget_unstored_suspended(&self) {
+        let sessions = self.kernel_sessions.read().unwrap().clone();
+        for session in sessions {
+            let id = session.connection.session_id.clone();
+            if session.state.read().await.status != models::Status::Suspended
+                || Self::stored_session(&id).is_some()
+            {
+                continue;
+            }
+            log::info!(
+                "[session {}] Forgetting: its snapshot is not in the suspend store",
+                id
+            );
+            kernel_session::job_object::release_session_job(&id);
+            self.mcp.drop_caller_service(&id).await;
+            self.kernel_sessions
+                .write()
+                .unwrap()
+                .retain(|s| s.connection.session_id != id);
+        }
     }
 
     fn stored_session(session_id: &str) -> Option<models::ActiveSession> {
@@ -2678,7 +2705,8 @@ where
                     resource_include_children: include_children,
                     log_level: log_level_enum,
                     shutdown_action: Some(settings.shutdown_action),
-                    suspend_max_bytes: store.map(|s| s.max_bytes() as i64),
+                    suspend_max_bytes: store.as_ref().map(|s| s.max_bytes() as i64),
+                    suspend_dir: store.map(|s| s.root().display().to_string()),
                     suspend_expire_days: enabled.then_some(settings.expire_days as i32),
                     suspend_unserializable: enabled.then_some(settings.unserializable),
                     no_client_grace_seconds: Some(settings.no_client_grace.as_secs() as i32),
@@ -2704,6 +2732,9 @@ where
 
         if let Err(e) = Self::set_suspend_configuration(&configuration) {
             return Ok(SetServerConfigurationResponse::Error(e));
+        }
+        if configuration.suspend_dir.is_some() {
+            self.forget_unstored_suspended().await;
         }
 
         // Check if idle_shutdown_hours is provided in the configuration

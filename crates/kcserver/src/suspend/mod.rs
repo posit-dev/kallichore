@@ -14,21 +14,44 @@ pub mod restore;
 pub mod session;
 pub mod store;
 
-use std::sync::{Arc, OnceLock};
+use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
 
 use kallichore_api::models;
 
 use store::SuspendStore;
 
-static STORE: OnceLock<Arc<SuspendStore>> = OnceLock::new();
+static STORE: RwLock<Option<Arc<SuspendStore>>> = RwLock::new(None);
 
 /// Enable suspend with the store at `--suspend-dir`. Without it the feature is off.
 pub fn init(store: SuspendStore) {
-    let _ = STORE.set(Arc::new(store));
+    *STORE.write().unwrap() = Some(Arc::new(store));
 }
 
 pub fn store() -> Option<Arc<SuspendStore>> {
-    STORE.get().cloned()
+    STORE.read().unwrap().clone()
+}
+
+/// Keep suspended sessions in the store at `root` from now on. Sessions in
+/// the previous store stay there. Refused while a session is being suspended
+/// or resumed, since those operations work in the previous store.
+pub fn relocate(root: PathBuf) -> Result<(), SuspendError> {
+    let mut slot = STORE.write().unwrap();
+    let current = slot.as_ref().ok_or(SuspendError::Disabled)?;
+    if current.root() == root {
+        return Ok(());
+    }
+    if current.is_busy() {
+        return Err(SuspendError::InvalidState(
+            "A session is being suspended or resumed".to_string(),
+        ));
+    }
+    let store = current
+        .reopen(root.clone())
+        .map_err(|e| SuspendError::Failed(format!("Cannot use {}: {}", root.display(), e)))?;
+    log::info!("Suspended sessions are now kept in {}", root.display());
+    *slot = Some(Arc::new(store));
+    Ok(())
 }
 
 /// Errors from suspend operations that are not blockers.

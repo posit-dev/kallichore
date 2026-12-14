@@ -204,6 +204,22 @@ impl SuspendStore {
         Ok(store)
     }
 
+    /// Open the store at `root` with this store's identity and size limit.
+    pub fn reopen(&self, root: PathBuf) -> Result<Self, anyhow::Error> {
+        SuspendStore::open(
+            root,
+            self.server_id.clone(),
+            self.instance_id.clone(),
+            self.max_bytes(),
+        )
+    }
+
+    /// Whether this supervisor holds a session's lock, as it does while
+    /// suspending or resuming it.
+    pub fn is_busy(&self) -> bool {
+        !self.held.lock().unwrap().is_empty()
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
     }

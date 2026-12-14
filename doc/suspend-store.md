@@ -15,6 +15,8 @@ Status: version 1, implemented by Kallichore with `--suspend-dir`.
 
 Given to Kallichore with `--suspend-dir <path>`. With no flag the feature is off: suspend endpoints return an error and the store is never created.
 
+A client can move a running server to another store by setting `suspend_dir` in the server configuration. The change is refused while the server is suspending or resuming a session. Sessions in the previous store stay there, and the server forgets the suspended sessions whose records are not in the new store; moving records between stores is up to the client.
+
 | Host | Path passed |
 |---|---|
 | Positron Desktop, Remote SSH | `<supervisor extension global storage>/suspended-sessions`, or the `kernelSupervisor.suspend.location` setting. Under Remote SSH this is on the remote host. |
