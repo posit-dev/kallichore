@@ -1090,16 +1090,40 @@ async fn test_restart_suspended() {
     let client = server.create_client().await;
     let id = start_test_kernel(&client, &python, &[]).await;
     execute(&client, &id, "a = 1").await;
+    let _ = update_metadata(&client, &id, json!({ "notebook": "renamed.ipynb" })).await;
     suspend(&client, &id).await;
 
     restart(&client, &id).await;
     assert!(!session_dir(&store, &id).exists(), "snapshot not deleted");
     let s = session(&client, &id).await;
     assert!(s.suspend.is_none() && s.restore.is_none());
+    assert_eq!(s.client_metadata.unwrap()["notebook"], "renamed.ipynb");
     assert_eq!(
         execute(&client, &id, "print('a' in dir())").await.trim(),
         "False"
     );
+}
+
+#[tokio::test]
+async fn test_delete_after_resumed_elsewhere() {
+    let Some(python) = python().await else { return };
+    let (_tmp, store) = store_dir();
+    let first = server(&store, &[]).await;
+    let client = first.create_client().await;
+    let id = start_test_kernel(&client, &python, &[]).await;
+    suspend(&client, &id).await;
+
+    let second = server(&store, &[]).await;
+    let other = second.create_client().await;
+    resume(&other, &id, None).await;
+    wait_for(&other, &id, "restore complete", |s| s.restore.is_none()).await;
+    assert!(!session_dir(&store, &id).exists(), "snapshot not deleted");
+
+    // The first server still has the session, suspended, with nothing stored
+    match client.delete_session(id.clone()).await.unwrap() {
+        kallichore_api::DeleteSessionResponse::SessionDeleted(_) => {}
+        other => panic!("delete: {:?}", other),
+    }
 }
 
 #[tokio::test]
