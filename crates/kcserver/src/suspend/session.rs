@@ -273,6 +273,7 @@ impl KernelSession {
             }
         };
 
+        #[cfg_attr(target_os = "windows", allow(unused_mut))]
         let mut state = self.state.write().await;
         #[cfg(not(target_os = "windows"))]
         state.poll_working_dir().await;
