@@ -38,6 +38,7 @@ mod registration_socket;
 mod resource_monitor;
 mod server;
 mod startup_status;
+mod suspend;
 mod transport;
 mod websocket_service;
 mod wire_message;
@@ -220,6 +221,32 @@ struct Args {
     /// otherwise "tcp".
     #[arg(long)]
     transport: Option<String>,
+
+    /// The directory in which to keep suspended sessions. Suspend is
+    /// disabled unless this is given.
+    #[arg(long)]
+    suspend_dir: Option<PathBuf>,
+
+    /// The most bytes the suspend directory may hold; 0 means no limit.
+    /// Defaults to 5 GiB.
+    #[arg(long, default_value_t = 5 * 1024 * 1024 * 1024)]
+    suspend_max_size: u64,
+
+    /// An identifier for this server's host instance (such as a Workbench
+    /// session ID), recorded with the sessions it suspends.
+    #[arg(long)]
+    instance_id: Option<String>,
+
+    /// What to do with running sessions when the server shuts down: `exit`
+    /// stops them, `suspend` suspends them (needs --suspend-dir).
+    #[arg(long, default_value = "exit")]
+    shutdown_action: kallichore_api::models::ShutdownAction,
+
+    /// With suspend enabled: how many seconds to wait, once no client
+    /// process is alive and no session is connected, before shutting down
+    /// as if idle. 0 never does.
+    #[arg(long, default_value_t = 30)]
+    no_client_grace: u64,
 }
 
 #[derive(Subcommand, Debug)]
@@ -496,6 +523,34 @@ async fn main() {
     }
 
     log::debug!("Starting Kallichore");
+
+    if let Some(dir) = args.suspend_dir.clone() {
+        match suspend::store::SuspendStore::open(
+            dir.clone(),
+            server_id.clone(),
+            args.instance_id.clone(),
+            args.suspend_max_size,
+        ) {
+            Ok(store) => {
+                log::info!(
+                    "Suspend enabled; suspended sessions are kept in {}",
+                    dir.display()
+                );
+                suspend::init(store);
+            }
+            Err(e) => log::error!("Suspend disabled: cannot use {}: {}", dir.display(), e),
+        }
+    }
+    if args.shutdown_action == kallichore_api::models::ShutdownAction::Suspend {
+        if suspend::store().is_some() {
+            suspend::policy::update_settings(|s| s.shutdown_action = args.shutdown_action);
+        } else {
+            log::warn!("--shutdown-action suspend ignored: suspend is not enabled");
+        }
+    }
+    suspend::policy::update_settings(|s| {
+        s.no_client_grace = std::time::Duration::from_secs(args.no_client_grace)
+    });
 
     // Convert the transport to a server listener
     let server_listener = transport.into_server_listener();

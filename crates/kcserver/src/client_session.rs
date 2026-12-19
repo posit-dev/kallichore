@@ -111,6 +111,14 @@ impl ClientSession {
             channel_message.channel
         );
 
+        if self
+            .state
+            .read()
+            .await
+            .refuse_if_suspended(&channel_message)
+        {
+            return;
+        }
         match self.ws_zmq_tx.send(channel_message).await {
             Ok(_) => {
                 log::trace!("Sent message to Jupyter");
@@ -156,6 +164,7 @@ impl ClientSession {
             // Set the client socket path in the kernel state
             state.set_client_socket_path(self.socket_path.clone());
         }
+        crate::suspend::policy::on_attach(&self.state).await;
 
         // Interval timer for client pings
         let mut tick = tokio::time::interval(tokio::time::Duration::from_secs(10));
@@ -285,7 +294,7 @@ impl ClientSession {
         // Mark the session as disconnected
         {
             let mut state = self.state.write().await;
-            state.connected = false;
+            state.set_connected(false).await;
             // Clear the client socket path when disconnecting
             state.set_client_socket_path(None);
         }
@@ -623,7 +632,8 @@ impl ClientSession {
             state.set_connected(true).await;
             // Set the client socket path in the kernel state (None for named pipes)
             state.set_client_socket_path(self.socket_path.clone());
-        } // Create channels for bidirectional communication
+        }
+        crate::suspend::policy::on_attach(&self.state).await; // Create channels for bidirectional communication
         let (tx_to_pipe, mut rx_from_kernel) = tokio::sync::mpsc::channel::<String>(100);
         let (tx_to_kernel, rx_from_pipe) = tokio::sync::mpsc::channel::<String>(100);
 
@@ -654,6 +664,7 @@ impl ClientSession {
         // Spawn task to handle pipe messages and send them to the kernel
         let client_id_clone = self.client_id.clone();
         let ws_zmq_tx_clone = self.ws_zmq_tx.clone();
+        let state = self.state.clone();
         let mut rx_from_pipe = rx_from_pipe;
         tokio::spawn(async move {
             while let Some(message_str) = rx_from_pipe.recv().await {
@@ -667,6 +678,9 @@ impl ClientSession {
                 match serde_json::from_str::<WebsocketMessage>(&message_str) {
                     Ok(ws_message) => match ws_message {
                         WebsocketMessage::Jupyter(jupyter_message) => {
+                            if state.read().await.refuse_if_suspended(&jupyter_message) {
+                                continue;
+                            }
                             if let Err(e) = ws_zmq_tx_clone.send(jupyter_message).await {
                                 log::error!(
                                     "[client {}] Failed to send message to kernel: {}",

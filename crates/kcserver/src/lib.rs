@@ -29,6 +29,7 @@ pub mod registration_socket;
 pub mod resource_monitor;
 pub mod server;
 pub mod startup_status;
+pub mod suspend;
 pub mod transport;
 pub mod websocket_service;
 pub mod wire_message;
