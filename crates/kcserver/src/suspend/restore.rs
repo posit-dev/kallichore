@@ -337,7 +337,10 @@ impl KernelSession {
     /// no longer needed.
     pub(crate) async fn restore_finished(&self) {
         let id = &self.connection.session_id;
-        if let Some(store) = super::store() {
+        // A suspend in progress is writing a new generation next to the
+        // snapshot; it removes the snapshot itself
+        let suspending = self.state.read().await.status == models::Status::Suspending;
+        if let Some(store) = super::store().filter(|_| !suspending) {
             if let Err(e) = store.delete(id) {
                 log::warn!("[session {}] Failed to delete restored snapshot: {}", id, e);
             }

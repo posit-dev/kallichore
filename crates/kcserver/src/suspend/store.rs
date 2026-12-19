@@ -478,10 +478,23 @@ impl SuspendStore {
                             })
                         }
                         _ => {
-                            // Stale: exactly one contender's rename succeeds
+                            // Stale. Another contender may have replaced it
+                            // since it was read, so check what was moved
+                            // aside and put a live lock back.
                             let aside =
                                 path.with_file_name(format!("lock.stale.{}", uuid::Uuid::new_v4()));
                             if fs::rename(&path, &aside).is_ok() {
+                                let live = match read_lock(&aside) {
+                                    Some(lock) => !self.is_stale(&lock),
+                                    None => !file_older_than(&aside, LOCK_STALE_SECS as u64),
+                                };
+                                if live && fs::hard_link(&aside, &path).is_ok() {
+                                    let _ = fs::remove_file(&aside);
+                                    return Err(StoreError::InUse {
+                                        pid: 0,
+                                        host: String::new(),
+                                    });
+                                }
                                 let _ = fs::remove_file(&aside);
                             }
                         }

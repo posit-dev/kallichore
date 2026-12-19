@@ -1286,6 +1286,7 @@ impl<C> Server<C> {
             let mut state = session.state.write().await;
             state.suspend_info = None;
             model.working_directory = working_dir.unwrap_or(state.working_directory.clone());
+            model.client_metadata = state.client_metadata.clone();
         }
         if let Some(env) = env {
             model.env = env;
@@ -1666,8 +1667,11 @@ where
             None => return Ok(DeleteSessionResponse::SessionNotFound),
         };
 
-        // A suspended session's snapshot goes with it
-        if status == models::Status::Suspended {
+        // A suspended session's snapshot goes with it, unless it was resumed
+        // elsewhere and is gone already
+        if status == models::Status::Suspended
+            && suspend::store().is_some_and(|s| s.load(&session_id).is_ok())
+        {
             if let Err(e) = Self::delete_snapshot(&session_id) {
                 return Ok(DeleteSessionResponse::FailedToDeleteSession(e.to_model()));
             }

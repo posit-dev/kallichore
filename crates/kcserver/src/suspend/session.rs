@@ -488,14 +488,6 @@ impl KernelSession {
         let store = store().expect("suspend store");
         let id = &record.session_id;
         let disk_bytes = dir_size(dir);
-        {
-            let mut state = self.state.write().await;
-            state.suspend_exit_expected = true;
-            let held: Vec<JupyterMessage> = state.execution_queue.pending.drain(..).collect();
-            for msg in held {
-                state.refuse_if_suspended(&msg);
-            }
-        }
 
         // The state is saved: record it before the kernel goes, so the
         // session is complete as soon as clients see it suspended. Until the
@@ -510,15 +502,32 @@ impl KernelSession {
             r.previous_kernel_dir = None;
             r.restore = None;
         });
+        let suspended = match result {
+            Ok(r) => r,
+            // The kernel no longer runs code once it has saved, so it goes
+            // either way; the snapshot cannot be used without its record
+            Err(e) => {
+                let error = format!("Failed to record the suspend: {}", e);
+                log::error!("[session {}] {}", id, error);
+                self.stop_kernel().await;
+                self.abort_suspend(record, failure(error, vec![])).await;
+                return;
+            }
+        };
         if let Some(previous) = &record.previous_kernel_dir {
             if let Ok(path) = store.kernel_path(id, previous) {
                 let _ = store.remove_dir(&path);
             }
         }
         store.release(id);
-        match result {
-            Ok(record) => self.state.write().await.suspend_info = Some(record.suspend_info()),
-            Err(e) => log::error!("[session {}] Failed to record suspend: {}", id, e),
+        {
+            let mut state = self.state.write().await;
+            state.suspend_info = Some(suspended.suspend_info());
+            state.suspend_exit_expected = true;
+            let held: Vec<JupyterMessage> = state.execution_queue.pending.drain(..).collect();
+            for msg in held {
+                state.refuse_if_suspended(&msg);
+            }
         }
 
         self.stop_kernel().await;
@@ -564,7 +573,11 @@ impl KernelSession {
     async fn abort_suspend(&self, record: &SessionRecord, f: SuspendFailure) {
         let store = store().expect("suspend store");
         let id = &record.session_id;
-        let alive = self.state.read().await.status == models::Status::Suspending;
+        let (alive, restored) = {
+            let state = self.state.read().await;
+            let alive = state.status == models::Status::Suspending;
+            (alive, alive && state.restore.is_none())
+        };
         log::info!("[session {}] Suspend failed: {}", id, f.error);
         if let Ok(path) = store.kernel_path(id, &record.kernel_dir) {
             let _ = store.remove_dir(&path);
@@ -572,7 +585,7 @@ impl KernelSession {
         let mut info = None;
         match &record.previous_kernel_dir {
             // Still restoring from the previous generation
-            Some(previous) => {
+            Some(previous) if !restored => {
                 let result = store.update(id, |r| {
                     r.kernel_dir = previous.clone();
                     r.previous_kernel_dir = None;
@@ -589,7 +602,8 @@ impl KernelSession {
                 }
                 info = result.ok().map(|r| r.suspend_info());
             }
-            None => {
+            // Nothing saved, or the restore finished during the suspend
+            _ => {
                 if let Err(e) = store.delete(id) {
                     log::warn!("[session {}] Failed to delete suspend data: {}", id, e);
                 }

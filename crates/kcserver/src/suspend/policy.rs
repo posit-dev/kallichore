@@ -106,21 +106,30 @@ fn begin(sessions: Sessions, cancellable: bool) -> Result<Running, Arc<Operation
 
 /// Shut the server down: with `suspend`, suspend every running session that
 /// can be (best effort); then stop the remaining kernels and exit. If an
-/// operation is already running, the server exits when it ends instead.
+/// operation is already running, the server exits when it ends instead; a
+/// shutdown that cannot be cancelled runs itself if a client cancelled that
+/// operation.
 pub async fn shutdown_and_exit(
     sessions: Sessions,
     suspend: Option<SuspendReason>,
     cancellable: bool,
 ) {
-    let run = match begin(sessions, cancellable) {
-        Ok(run) => run,
-        Err(op) => {
-            log::info!("Shutdown requested during a suspend-all; exiting when it ends");
-            if !cancellable {
+    let mut joined = false;
+    let run = loop {
+        match begin(sessions.clone(), cancellable) {
+            Ok(run) => break run,
+            Err(op) => {
+                if !joined {
+                    log::info!("Shutdown requested during a suspend-all; exiting when it ends");
+                    joined = true;
+                }
+                op.exit.store(true, SeqCst);
+                if cancellable {
+                    return;
+                }
                 op.cancellable.store(false, SeqCst);
+                tokio::time::sleep(POLL).await;
             }
-            op.exit.store(true, SeqCst);
-            return;
         }
     };
     run.0.exit.store(true, SeqCst);
