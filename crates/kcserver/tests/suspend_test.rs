@@ -84,12 +84,26 @@ fn test_kernel_session(id: &str, python: &str, env: &[(&str, &str)]) -> models::
     session
 }
 
+/// Whether a kernel could not start because another process bound one of its
+/// ports first. kcserver picks free ports and the kernel binds them later, so
+/// with many servers starting kernels at once this happens now and then.
+fn port_taken(e: &models::StartupError) -> bool {
+    e.output
+        .as_deref()
+        .is_some_and(|o| o.contains("Address already in use") || o.contains("Address in use"))
+}
+
+const START_TRIES: usize = 3;
+
 async fn start(client: &Client, session: models::NewSession) -> String {
     let id = session.session_id.clone();
     create_session_with_client(client, session).await;
-    match client.start_session(id.clone()).await.unwrap() {
-        StartSessionResponse::Started(_) => {}
-        other => panic!("start failed: {:?}", other),
+    for tries in 1.. {
+        match client.start_session(id.clone()).await.unwrap() {
+            StartSessionResponse::Started(_) => break,
+            StartSessionResponse::StartFailed(e) if port_taken(&e) && tries < START_TRIES => {}
+            other => panic!("start failed: {:?}", other),
+        }
     }
     wait_for(client, &id, "idle", |s| s.status == Status::Idle).await;
     id
@@ -171,10 +185,14 @@ async fn suspend(client: &Client, id: &str) -> ActiveSession {
 }
 
 async fn resume(client: &Client, id: &str, req: Option<ResumeSession>) -> models::ResumeResult {
-    match client.resume_session(id.to_string(), req).await.unwrap() {
-        ResumeSessionResponse::Resumed(r) => r,
-        other => panic!("resume: {:?}", other),
+    for tries in 1.. {
+        match client.resume_session(id.to_string(), req.clone()).await.unwrap() {
+            ResumeSessionResponse::Resumed(r) => return r,
+            ResumeSessionResponse::ResumeFailed(e) if port_taken(&e) && tries < START_TRIES => {}
+            other => panic!("resume: {:?}", other),
+        }
     }
+    unreachable!()
 }
 
 fn session_dir(store: &Path, id: &str) -> PathBuf {
@@ -1075,9 +1093,13 @@ fn find_key<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::V
 }
 
 async fn restart(client: &Client, id: &str) {
-    match client.restart_session(id.to_string(), None).await.unwrap() {
-        kallichore_api::RestartSessionResponse::Restarted(_) => {}
-        other => panic!("restart: {:?}", other),
+    for tries in 1.. {
+        match client.restart_session(id.to_string(), None).await.unwrap() {
+            kallichore_api::RestartSessionResponse::Restarted(_) => break,
+            kallichore_api::RestartSessionResponse::RestartFailed(e)
+                if port_taken(&e) && tries < START_TRIES => {}
+            other => panic!("restart: {:?}", other),
+        }
     }
     wait_for(client, id, "idle", |s| s.status == Status::Idle).await;
 }

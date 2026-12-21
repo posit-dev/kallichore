@@ -1529,16 +1529,15 @@ mod tests {
         (port, handle)
     }
 
-    async fn dead_endpoint() -> Endpoint {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
-        Endpoint::parse(&format!("http://127.0.0.1:{}/mcp/w/x", port), "secret").unwrap()
+    /// An endpoint nothing can listen on. A port that was free a moment ago
+    /// may already belong to another test.
+    fn dead_endpoint() -> Endpoint {
+        Endpoint::parse("http://127.0.0.1:0/mcp/w/x", "secret").unwrap()
     }
 
     #[tokio::test]
     async fn unreachable_endpoints_are_tried_through_the_proxy() {
-        let endpoint = dead_endpoint().await;
+        let endpoint = dead_endpoint();
         let request = || {
             base_request(Method::GET, &endpoint)
                 .body(Full::new(Bytes::new()))
