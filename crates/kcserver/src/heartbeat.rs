@@ -273,6 +273,10 @@ impl HeartbeatMonitor {
         session_id: &str,
         offline: &mut bool,
     ) {
+        // A kernel writing its state may be too busy to answer
+        if state.read().await.status == Status::Suspending {
+            return;
+        }
         if !*offline {
             *offline = true;
             log::error!(

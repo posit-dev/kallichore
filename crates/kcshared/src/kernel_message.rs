@@ -89,6 +89,16 @@ pub struct ExecutionRequested {
     pub attribution: ExecutionAttribution,
 }
 
+/// Why a suspend failed. The session is running again.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SuspendFailure {
+    /// What went wrong
+    pub error: String,
+
+    /// What prevented the suspend, if anything specific did
+    pub blockers: Vec<models::Blocker>,
+}
+
 /// Messages that are sent from Kallichore to the client about the kernel
 /// itself. For messages bridging the Jupyter protocol, see `JupyterMessage`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -132,4 +142,14 @@ pub enum KernelMessage {
     /// before the `execute_request` is queued, so it always precedes the
     /// iopub traffic it explains.
     ExecutionRequested(ExecutionRequested),
+
+    /// The kernel reported progress saving its state. The parameter is the
+    /// kernel's `suspend_progress` content.
+    SuspendProgress(serde_json::Value),
+
+    /// A suspend failed or was cancelled.
+    SuspendFailed(SuspendFailure),
+
+    /// Restore progress changed after a resume.
+    RestoreProgress(models::RestoreProgress),
 }

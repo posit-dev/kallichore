@@ -63,6 +63,8 @@ pub fn create_test_session(session_id: String, python_cmd: &str) -> NewSession {
         continuation_prompt: "   ...: ".to_string(),
         notebook_uri: None,
         workspace_id: None,
+        client_metadata: None,
+        workspace_key: None,
         session_mode: SessionMode::Console,
         argv: vec![
             python_cmd.to_string(),

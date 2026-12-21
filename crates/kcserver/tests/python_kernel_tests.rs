@@ -340,6 +340,8 @@ async fn test_multiple_kernel_sessions() {
             continuation_prompt: "   ...: ".to_string(),
             notebook_uri: None,
             workspace_id: None,
+            client_metadata: None,
+            workspace_key: None,
             session_mode: SessionMode::Console,
             argv: vec![
                 python_cmd.clone(),
@@ -1434,6 +1436,8 @@ async fn test_kernel_starts_with_bad_shell_env_var() {
             continuation_prompt: "   ...: ".to_string(),
             notebook_uri: None,
             workspace_id: None,
+            client_metadata: None,
+            workspace_key: None,
             session_mode: SessionMode::Console,
             argv: vec![
                 python_cmd.clone(),
@@ -1579,6 +1583,8 @@ async fn test_startup_environment_functionality() {
                 session_mode: SessionMode::Console,
                 notebook_uri: None,
                 workspace_id: None,
+                client_metadata: None,
+                workspace_key: None,
                 argv: vec![
                     python_cmd.to_string(),
                     "-m".to_string(),
@@ -1892,6 +1898,8 @@ async fn test_startup_environment_command_mode() {
             continuation_prompt: "   ...: ".to_string(),
             notebook_uri: None,
             workspace_id: None,
+            client_metadata: None,
+            workspace_key: None,
             session_mode: SessionMode::Console,
             argv: vec![
                 python_cmd.clone(),
@@ -2095,6 +2103,8 @@ async fn test_startup_environment_script_mode() {
             continuation_prompt: "   ...: ".to_string(),
             notebook_uri: None,
             workspace_id: None,
+            client_metadata: None,
+            workspace_key: None,
             session_mode: SessionMode::Console,
             argv: vec![
                 python_cmd.clone(),

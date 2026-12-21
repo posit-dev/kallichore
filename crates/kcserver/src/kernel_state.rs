@@ -6,13 +6,14 @@
 //
 //
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use async_channel::Sender;
 use kallichore_api::models;
 use kcshared::{
     jupyter_message::JupyterMessage,
-    kernel_message::{KernelMessage, StatusUpdate},
+    kernel_message::{KernelMessage, StatusUpdate, SuspendFailure},
     websocket_message::WebsocketMessage,
 };
 use tokio::sync::mpsc;
@@ -96,6 +97,31 @@ pub struct KernelState {
     /// to collect iopub output and the shell reply without going through
     /// the WebSocket.
     pub rpc_listeners: HashMap<String, mpsc::UnboundedSender<JupyterMessage>>,
+
+    /// IDs of control requests whose IOPub status the kernel may still
+    /// publish; that status is not the session's.
+    pub control_requests: HashSet<String>,
+
+    /// Suspend details, while suspending or suspended.
+    pub suspend_info: Option<models::SuspendInfo>,
+
+    /// Restore progress, from resume until the snapshot is no longer needed.
+    pub restore: Option<models::RestoreProgress>,
+
+    /// Signalled to cancel a suspend in progress.
+    pub suspend_cancel: Option<Arc<tokio::sync::Notify>>,
+
+    /// Set once the kernel has saved its state, so its exit means suspended.
+    pub suspend_exit_expected: bool,
+
+    /// Why the last suspend failed.
+    pub suspend_failure: Option<SuspendFailure>,
+
+    /// The message type of the request that last made the kernel busy.
+    pub busy_reason: Option<String>,
+
+    /// The client's metadata for the session, which the client can replace.
+    pub client_metadata: Option<serde_json::Value>,
 }
 
 impl KernelState {
@@ -108,7 +134,7 @@ impl KernelState {
     ) -> Self {
         KernelState {
             session_id: session.session_id.clone(),
-            status: models::Status::Idle,
+            status: models::Status::Uninitialized,
             working_directory,
             connected: false,
             restarting: false,
@@ -128,6 +154,14 @@ impl KernelState {
             kernel_info: None,
             resource_usage: None,
             rpc_listeners: HashMap::new(),
+            control_requests: HashSet::new(),
+            suspend_info: None,
+            restore: None,
+            suspend_cancel: None,
+            suspend_exit_expected: false,
+            suspend_failure: None,
+            busy_reason: None,
+            client_metadata: session.client_metadata.clone(),
         }
     }
 
@@ -194,6 +228,31 @@ impl KernelState {
         }
     }
 
+    /// Answer `msg` with `SessionSuspended` if it is an execute request and
+    /// the kernel has saved its state (it is exiting or gone). Returns
+    /// whether it was answered.
+    pub fn refuse_if_suspended(&self, msg: &JupyterMessage) -> bool {
+        if msg.header.msg_type != "execute_request"
+            || !(self.suspend_exit_expected || self.status == models::Status::Suspended)
+        {
+            return false;
+        }
+        for reply in crate::suspend::session::suspended_replies(msg) {
+            let _ = self.ws_json_tx.try_send(WebsocketMessage::Jupyter(reply));
+        }
+        true
+    }
+
+    /// The status a kernel's exit leaves the session in: suspended after a
+    /// completed suspend or during an unfinished resume, exited otherwise.
+    pub fn status_after_exit(&self) -> models::Status {
+        if self.suspend_exit_expected || self.restore.is_some() {
+            models::Status::Suspended
+        } else {
+            models::Status::Exited
+        }
+    }
+
     /// Set the kernel's status.
     pub async fn set_status(&mut self, status: models::Status, reason: Option<String>) {
         log::debug!(
@@ -207,6 +266,11 @@ impl KernelState {
             }
         );
 
+        self.busy_reason = match status {
+            models::Status::Busy => reason.clone(),
+            _ => None,
+        };
+
         // If the status didn't change, don't perform any side effects or notify the client.
         if self.status == status {
             return;
@@ -217,8 +281,10 @@ impl KernelState {
         // shutdown_request) resurrect it into a running state. Coming back to
         // life only happens via an explicit restart, which moves the status
         // through 'starting' first.
-        if self.status == models::Status::Exited
-            && matches!(status, models::Status::Idle | models::Status::Busy)
+        if matches!(
+            self.status,
+            models::Status::Exited | models::Status::Suspended
+        ) && matches!(status, models::Status::Idle | models::Status::Busy)
         {
             log::debug!(
                 "[session {}] Ignoring status '{}' => '{}'; kernel has already exited",
@@ -231,19 +297,32 @@ impl KernelState {
 
         self.status = status;
 
-        // When exiting ...
-        if status == models::Status::Exited {
-            // ... clear the execution queue
+        // When the process is gone ...
+        if matches!(status, models::Status::Exited | models::Status::Suspended) {
+            // ... answer or clear the execution queue
+            if status == models::Status::Suspended {
+                let queue = std::mem::replace(&mut self.execution_queue, ExecutionQueue::new());
+                for msg in queue.active.iter().chain(queue.pending.iter()) {
+                    self.refuse_if_suspended(msg);
+                }
+            }
             self.execution_queue.clear();
             // ... clear the process ID (no longer running)
             self.process_id = None;
+            // ... and drop RPC listeners, which ends their collectors
+            self.rpc_listeners.clear();
+            self.control_requests.clear();
+            self.suspend_exit_expected = false;
         }
 
         // When idle, record the time at which the kernel became idle
-        if status == models::Status::Idle
-            || status == models::Status::Ready
-            || status == models::Status::Exited
-        {
+        if matches!(
+            status,
+            models::Status::Idle
+                | models::Status::Ready
+                | models::Status::Exited
+                | models::Status::Suspended
+        ) {
             self.idle_since = Some(std::time::Instant::now());
             self.nudge_idle().await;
         } else {
