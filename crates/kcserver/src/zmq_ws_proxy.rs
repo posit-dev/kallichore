@@ -7,7 +7,7 @@
 //
 
 use async_channel::{Receiver, Sender};
-use event_listener::{Event, EventListener};
+use event_listener::Event;
 use futures::{stream, StreamExt};
 use kallichore_api::models;
 use kcshared::{
@@ -15,8 +15,11 @@ use kcshared::{
     kernel_message::KernelMessage,
     websocket_message::WebsocketMessage,
 };
-use std::{str::FromStr, sync::Arc};
-use tokio::{select, sync::RwLock};
+use std::{pin::Pin, str::FromStr, sync::Arc};
+use tokio::{
+    select,
+    sync::{futures::Notified, Notify, RwLock},
+};
 use zeromq::{
     util::PeerIdentity, DealerSocket, Socket, SocketEvent, SocketOptions, SocketRecv, SocketSend,
     SubSocket, ZmqMessage,
@@ -71,7 +74,7 @@ impl ZmqWsProxy {
         state: Arc<RwLock<KernelState>>,
         ws_json_tx: Sender<WebsocketMessage>,
         ws_zmq_rx: Receiver<JupyterMessage>,
-        exit_event: Arc<Event>,
+        exit_event: Arc<Notify>,
     ) -> Self {
         let session_id = connection.session_id.clone();
         let disconnected_event = Arc::new(Event::new());
@@ -334,7 +337,10 @@ impl ZmqWsProxy {
     /// Forward messages until the kernel exits or disconnects.
     ///
     /// - `exited`: Resolves when the kernel exits
-    pub async fn listen(&mut self, mut exited: EventListener) -> Result<(), anyhow::Error> {
+    pub async fn listen(
+        &mut self,
+        mut exited: Pin<&mut Notified<'_>>,
+    ) -> Result<(), anyhow::Error> {
         let session_id = self.connection.session_id.clone();
         log::debug!(
             "[session {}] Starting ZeroMQ-WebSocket proxy",

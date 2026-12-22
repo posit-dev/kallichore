@@ -552,7 +552,7 @@ impl KernelSession {
     /// Stop the kernel: ask it to shut down, then kill it if it is still there
     /// after 10 seconds.
     pub async fn stop_kernel(&self) {
-        let exited = self.exit_event.listen();
+        let exited = self.exit_event.notified();
         if matches!(
             self.state.read().await.status,
             models::Status::Exited | models::Status::Suspended | models::Status::Uninitialized
@@ -573,7 +573,7 @@ impl KernelSession {
     /// Kill the kernel process, if there is one, and wait for it to exit. Its
     /// descendants go too, since the process may be a launcher for the kernel.
     pub async fn kill_kernel(&self) {
-        let exited = self.exit_event.listen();
+        let exited = self.exit_event.notified();
         // Read first, so that the lock isn't held while waiting for the exit
         let pid = self.state.read().await.process_id;
         if let Some(pid) = pid {

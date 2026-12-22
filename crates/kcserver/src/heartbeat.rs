@@ -9,7 +9,7 @@
 use std::sync::Arc;
 
 use kallichore_api::models::Status;
-use tokio::sync::RwLock;
+use tokio::sync::{Notify, RwLock};
 use zeromq::ReqSocket;
 use zeromq::Socket;
 use zeromq::SocketRecv;
@@ -23,7 +23,7 @@ pub struct HeartbeatMonitor {
     state: Arc<RwLock<KernelState>>,
     session_id: String,
     address: String,
-    exit_event: Arc<Event>,
+    exit_event: Arc<Notify>,
     disconnected_event: Arc<Event>,
 }
 
@@ -42,7 +42,7 @@ impl HeartbeatMonitor {
         state: Arc<RwLock<KernelState>>,
         session_id: String,
         address: String,
-        exit_event: Arc<Event>,
+        exit_event: Arc<Notify>,
         disconnected_event: Arc<Event>,
     ) -> Self {
         Self {
@@ -147,14 +147,14 @@ impl HeartbeatMonitor {
     /// Handle the heartbeat response or exit event
     async fn handle_heartbeat_response(
         hb_socket: &mut ReqSocket,
-        exit_event: &Arc<Event>,
+        exit_event: &Arc<Notify>,
         state: &Arc<RwLock<KernelState>>,
         disconnected_event: &Arc<Event>,
         session_id: &str,
         offline: &mut bool,
         initial: &mut bool,
     ) -> bool {
-        let exit_listener = exit_event.listen();
+        let exit_listener = exit_event.notified();
         tokio::select! {
             _ = exit_listener => {
                 log::debug!(
@@ -292,11 +292,11 @@ impl HeartbeatMonitor {
 
     /// Wait for the next heartbeat interval or exit if signaled
     async fn wait_or_exit(
-        exit_event: &Arc<Event>,
+        exit_event: &Arc<Notify>,
         session_id: &str,
         _hb_socket: &mut ReqSocket,
     ) -> bool {
-        let exit_listener = exit_event.listen();
+        let exit_listener = exit_event.notified();
         tokio::select! {
             _ = exit_listener => {
                 log::debug!(

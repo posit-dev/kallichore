@@ -9,11 +9,10 @@
 //! Kernel lifecycle management (restart, shutdown, interrupt).
 
 use async_channel::{SendError, Sender};
-use event_listener::Event;
 use kallichore_api::models::{self, StartupError, VarAction};
 use kcshared::jupyter_message::{JupyterChannel, JupyterMessage, JupyterMessageHeader};
 use std::{fs, sync::Arc};
-use tokio::sync::RwLock;
+use tokio::sync::{Notify, RwLock};
 
 use crate::{error::KSError, kernel_state::KernelState, working_dir::expand_path};
 
@@ -31,7 +30,7 @@ pub struct LifecycleManager {
     ws_zmq_tx: Sender<JupyterMessage>,
 
     /// Event that fires when the process exits
-    exit_event: Arc<Event>,
+    exit_event: Arc<Notify>,
 
     /// Original working directory from the model
     #[allow(dead_code)]
@@ -44,7 +43,7 @@ impl LifecycleManager {
         session_id: String,
         state: Arc<RwLock<KernelState>>,
         ws_zmq_tx: Sender<JupyterMessage>,
-        exit_event: Arc<Event>,
+        exit_event: Arc<Notify>,
         original_working_directory: String,
     ) -> Self {
         Self {
@@ -248,7 +247,7 @@ impl LifecycleManager {
     /// It returns when the kernel has exited and can be started again.
     pub async fn wait_for_exit_and_signal(&self) -> bool {
         // Wait for the kernel to exit
-        let listener = self.exit_event.listen();
+        let listener = self.exit_event.notified();
         listener.await;
 
         // Check if the kernel is still restarting, and clear the restarting flag

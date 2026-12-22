@@ -25,10 +25,9 @@ use std::time::Duration;
 
 use async_channel::{Receiver, Sender};
 use chrono::{DateTime, Utc};
-use event_listener::Event;
 use kallichore_api::models::{self, StartupError};
 use kcshared::{jupyter_message::JupyterMessage, websocket_message::WebsocketMessage};
-use tokio::sync::RwLock;
+use tokio::sync::{Notify, RwLock};
 
 use crate::{
     connection_file::ConnectionFile, execution_history::RECENT_ENTRIES,
@@ -90,8 +89,10 @@ pub struct KernelSession {
     /// The channel to receive ZMQ messages from the kernel
     pub ws_zmq_rx: Receiver<JupyterMessage>,
 
-    /// The exit event; fires when the kernel process exits
-    pub exit_event: Arc<Event>,
+    /// The exit event; fires when the kernel process exits. A `Notify` woken
+    /// with `notify_waiters` reaches only those already waiting, so one
+    /// kernel's exit is never taken for its successor's.
+    pub exit_event: Arc<Notify>,
 
     /// The MCP server, whose endpoint the kernel is given when the session
     /// belongs to a registered workspace. Weak because the MCP server holds
@@ -146,7 +147,7 @@ impl KernelSession {
             started,
             #[cfg(windows)]
             interrupt_event_handle,
-            exit_event: Arc::new(Event::new()),
+            exit_event: Arc::new(Notify::new()),
             reserved_ports,
             mcp,
         };
@@ -507,7 +508,7 @@ impl KernelSession {
             // Mark kernel as exited
             {
                 let mut state = kernel.state.write().await;
-                kernel.exit_event.notify(usize::MAX);
+                kernel.exit_event.notify_waiters();
                 state
                     .set_status(
                         models::Status::Exited,
@@ -679,7 +680,8 @@ impl KernelSession {
 
         // Listens for as long as the proxy runs, so that it can't miss the
         // exit and go on to take messages meant for the session's next kernel
-        let mut exited = self.exit_event.listen();
+        let exited = self.exit_event.notified();
+        tokio::pin!(exited);
 
         let connection_timeout =
             Duration::from_secs(self.model.connection_timeout.unwrap_or(30) as u64);

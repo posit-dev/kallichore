@@ -3377,6 +3377,22 @@ impl<C> Server<C> {
             session_id, pipe_name
         );
 
+        // Create the pipe before returning its name, so that the client can
+        // open it right away
+        let pipe_server =
+            match tokio::net::windows::named_pipe::ServerOptions::new().create(&pipe_name) {
+                Ok(server) => server,
+                Err(e) => {
+                    let message = format!("Failed to create named pipe {}: {}", pipe_name, e);
+                    log::error!("create_named_pipe_channel: {}", message);
+                    return Ok(ChannelsUpgradeResponse::InvalidRequest(models::Error {
+                        message,
+                        code: "named_pipe_error".to_string(),
+                        details: None,
+                    }));
+                }
+            };
+
         // Spawn a task to handle connections to this named pipe
         let kernel_sessions = self.kernel_sessions.clone();
         let client_sessions = self.client_sessions.clone();
@@ -3385,6 +3401,7 @@ impl<C> Server<C> {
 
         tokio::spawn(async move {
             Self::handle_named_pipe_connections(
+                pipe_server,
                 pipe_name_for_task,
                 session_id_for_task,
                 kernel_sessions,
@@ -3405,6 +3422,7 @@ impl<C> Server<C> {
     /// Handle incoming connections to a Windows named pipe
     #[cfg(windows)]
     async fn handle_named_pipe_connections(
+        pipe_server: tokio::net::windows::named_pipe::NamedPipeServer,
         pipe_name: String,
         session_id: String,
         kernel_sessions: Arc<RwLock<Vec<KernelSession>>>,
@@ -3415,18 +3433,6 @@ impl<C> Server<C> {
             pipe_name,
             session_id
         );
-
-        // Create a real named pipe server using Windows APIs
-        let pipe_server =
-            match tokio::net::windows::named_pipe::ServerOptions::new().create(&pipe_name) {
-                Ok(server) => server,
-                Err(e) => {
-                    log::error!("Failed to create named pipe server {}: {}", pipe_name, e);
-                    return;
-                }
-            };
-
-        log::info!("Named pipe server created successfully: {}", pipe_name);
 
         // Wait for a client to connect
         match pipe_server.connect().await {
