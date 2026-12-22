@@ -653,7 +653,8 @@ impl KernelSession {
     /// supplies it, so callers pass a corrected connection in that case.
     ///
     /// `answer_timeout` limits the wait for the kernel's first reply once its
-    /// sockets are connected.
+    /// sockets are connected. A kernel that still answers heartbeats is given
+    /// longer.
     async fn start_zmq_proxy(
         &self,
         connection_file: ConnectionFile,
@@ -688,13 +689,21 @@ impl KernelSession {
                 .map_err(KSError::SessionConnectionFailed)?;
             self.record_startup_processes().await;
             let info = proxy.get_kernel_info();
-            match answer_timeout {
-                Some(limit) => tokio::time::timeout(limit, info).await.map_err(|_| {
-                    KSError::NoKernelInfo(anyhow::anyhow!("no answer after {:?}", limit))
-                })?,
-                None => info.await,
+            let Some(limit) = answer_timeout else {
+                return info.await.map_err(KSError::SessionConnectionFailed);
+            };
+            tokio::pin!(info);
+            loop {
+                if let Ok(result) = tokio::time::timeout(limit, &mut info).await {
+                    return result.map_err(KSError::SessionConnectionFailed);
+                }
+                if self.state.read().await.status == models::Status::Offline {
+                    return Err(KSError::NoKernelInfo(anyhow::anyhow!(
+                        "no answer after {:?}",
+                        limit
+                    )));
+                }
             }
-            .map_err(KSError::SessionConnectionFailed)
         };
 
         // Wait for either the kernel to answer or for the session to exit
@@ -708,8 +717,10 @@ impl KernelSession {
             }
             Err(e) => {
                 e.log();
-                let output = self.consume_output_streams();
+                // When the kernel exits, its output and exit event are left
+                // for the client
                 if !matches!(e, KSError::ExitedBeforeConnection) {
+                    let output = self.consume_output_streams();
                     let _ = status_tx
                         .send(StartupStatus::ConnectionFailed(output, e))
                         .await;

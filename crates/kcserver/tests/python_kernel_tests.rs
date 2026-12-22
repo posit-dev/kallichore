@@ -420,7 +420,8 @@ async fn test_unresponsive_kernel_times_out() {
     }
 }
 
-/// Startup code may run for longer than the connection timeout.
+/// Startup code may run for longer than the answer timeout (ten times the
+/// connection timeout) as long as the kernel answers heartbeats.
 #[tokio::test]
 async fn test_slow_startup_code() {
     let Some(python_cmd) = get_python_executable().await else {
@@ -436,8 +437,8 @@ async fn test_slow_startup_code() {
     let mut session = create_test_session(session_id.clone(), &python_cmd);
     session
         .argv
-        .push("--IPKernelApp.exec_lines=import time; time.sleep(8)".to_string());
-    session.connection_timeout = Some(5);
+        .push("--IPKernelApp.exec_lines=import time; time.sleep(35)".to_string());
+    session.connection_timeout = Some(3);
     create_session_with_client(&client, session).await;
     match client.start_session(session_id).await.unwrap() {
         kallichore_api::StartSessionResponse::Started(_) => {}
