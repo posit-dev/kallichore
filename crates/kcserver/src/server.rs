@@ -2275,16 +2275,15 @@ where
             sessions.push(session.clone());
         }
 
-        Ok(
-            match session
-                .resume(record, req.background.unwrap_or(false))
-                .await
-            {
-                Ok(result) => ResumeSessionResponse::Resumed(result),
-                Err(ResumeError::Startup(e)) => ResumeSessionResponse::ResumeFailed(e),
-                Err(ResumeError::Failed(e)) => ResumeSessionResponse::InvalidRequest(e.to_model()),
-            },
-        )
+        // In a task of its own, so that it finishes even if the client goes
+        // away and this request is dropped
+        let background = req.background.unwrap_or(false);
+        let resume = tokio::spawn(async move { session.resume(record, background).await });
+        Ok(match resume.await.expect("resume task failed") {
+            Ok(result) => ResumeSessionResponse::Resumed(result),
+            Err(ResumeError::Startup(e)) => ResumeSessionResponse::ResumeFailed(e),
+            Err(ResumeError::Failed(e)) => ResumeSessionResponse::InvalidRequest(e.to_model()),
+        })
     }
 
     async fn restore_session(

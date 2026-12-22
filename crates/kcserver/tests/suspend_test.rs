@@ -836,6 +836,63 @@ async fn test_startup_processes_do_not_block_suspend() {
     );
 }
 
+/// Child processes of the user's startup code are not part of the launch.
+#[tokio::test]
+async fn test_startup_code_child_processes_block_suspend() {
+    let Some(python) = python().await else { return };
+    let (_tmp, store) = store_dir();
+    let server = server(&store, &[]).await;
+    let client = server.create_client().await;
+    let id = format!("suspend-{}", Uuid::new_v4());
+    let mut session = test_kernel_session(&id, &python, &[]);
+    session.argv.push(format!(
+        "--IPKernelApp.exec_lines=import time; time.sleep(2)\n{}",
+        SPAWN
+    ));
+    start(&client, session).await;
+    let mut req = suspend_req();
+    req.dry_run = Some(true);
+    match client.suspend_session(id, req).await.unwrap() {
+        SuspendSessionResponse::DryRunResult(check) => {
+            assert_eq!(check.blockers.len(), 1, "{:?}", check.blockers);
+            assert_eq!(check.blockers[0].kind, "child_processes");
+        }
+        other => panic!("{:?}", other),
+    }
+}
+
+/// A shutdown that a client cancels leaves child processes alone.
+#[tokio::test]
+async fn test_cancelled_shutdown_keeps_child_processes() {
+    let Some(python) = python().await else { return };
+    let (_tmp, store) = store_dir();
+    let (mut server, client, slow, _) =
+        shutdown_fixture(&python, &store, &[("SUSPEND_TEST_SAVE_DELAY", "3")]).await;
+    let parent = start_test_kernel(&client, &python, &[]).await;
+    execute(&client, &parent, SPAWN).await;
+
+    match client.shutdown_server(None).await.unwrap() {
+        ShutdownServerResponse::ShuttingDown(_) => {}
+        other => panic!("{:?}", other),
+    }
+    wait_for(&client, &slow, "suspending", |s| {
+        s.status == Status::Suspending
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let url = format!(
+        "ws://127.0.0.1:{}/sessions/{}/channels",
+        server.port(),
+        slow
+    );
+    let _ws = CommunicationChannel::create_websocket(&url).await.unwrap();
+    wait_for(&client, &slow, "idle", |s| s.status == Status::Idle).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(server.is_running());
+    let running = execute(&client, &parent, "print(child.poll())").await;
+    assert_eq!(running.trim(), "None");
+}
+
 #[tokio::test]
 async fn test_child_processes_do_not_block_shutdown_suspend() {
     let Some(python) = python().await else { return };
@@ -974,6 +1031,30 @@ async fn test_no_client_grace_waits_for_resume() {
         tokio::time::sleep(Duration::from_millis(500)).await;
         set_grace(&client, 1).await;
     });
+}
+
+#[tokio::test]
+async fn test_resume_finishes_without_its_client() {
+    let Some(python) = python().await else { return };
+    let (_tmp, store) = store_dir();
+    let server = server(&store, &[]).await;
+    let client = server.create_client().await;
+    let id = start_test_kernel(&client, &python, &[("SUSPEND_TEST_PREPARE_DELAY", "4")]).await;
+    execute(&client, &id, "a = 1").await;
+    suspend(&client, &id).await;
+
+    let gone = server.create_client().await;
+    let call = gone.resume_session(id.clone(), None);
+    assert!(tokio::time::timeout(Duration::from_secs(3), call)
+        .await
+        .is_err());
+    drop(gone);
+    wait_for(&client, &id, "prepared", |s| {
+        s.restore
+            .as_ref()
+            .is_some_and(|r| r.state == models::RestoreProgressState::Paused)
+    })
+    .await;
 }
 
 async fn reassign(

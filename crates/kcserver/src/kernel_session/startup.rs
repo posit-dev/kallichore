@@ -380,10 +380,6 @@ impl StartupCoordinator {
         {
             let mut state = self.state.write().await;
             state.set_kernel_info(kernel_info.clone());
-            if let Some(pid) = state.process_id {
-                state.startup_processes =
-                    crate::process_tree::get_process_tree(&self.session_id, pid);
-            }
 
             // A successful kernel_info_reply means the kernel is alive and has
             // finished handling a shell request, i.e. it's idle and ready to

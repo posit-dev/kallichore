@@ -96,14 +96,14 @@ impl ProcessMonitor {
             let state = self.state.read().await;
             if state.status == models::Status::Starting {
                 let output = consume_output();
-                startup_tx
+                // Nobody is listening if the start has already failed
+                let _ = startup_tx
                     .send(StartupStatus::AbnormalExit(
                         code,
                         output,
                         KSError::ProcessAbnormalExit(status),
                     ))
-                    .await
-                    .expect("Failed to send startup status");
+                    .await;
             }
         }
 

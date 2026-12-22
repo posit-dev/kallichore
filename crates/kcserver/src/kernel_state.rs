@@ -56,7 +56,7 @@ pub struct KernelState {
     /// The current process ID of the kernel, or None if the kernel is not running.
     pub process_id: Option<u32>,
 
-    /// The kernel's process tree when it became ready. Besides the kernel, on
+    /// The kernel's process tree when its sockets came up. Besides the kernel, on
     /// Windows this has its console host, and the interpreter a venv's
     /// `python.exe` launches.
     pub startup_processes: HashSet<u32>,

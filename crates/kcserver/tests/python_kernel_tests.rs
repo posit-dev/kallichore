@@ -404,12 +404,44 @@ async fn test_unresponsive_kernel_times_out() {
     session.connection_timeout = Some(3);
     create_session_with_client(&client, session).await;
 
-    let start = client.start_session(session_id);
-    match tokio::time::timeout(Duration::from_secs(20), start).await {
+    let start = client.start_session(session_id.clone());
+    match tokio::time::timeout(Duration::from_secs(60), start).await {
         Ok(Ok(kallichore_api::StartSessionResponse::StartFailed(e))) => {
-            assert!(e.error.message.contains("Timed out"), "{:?}", e)
+            assert!(e.error.message.contains("no answer"), "{:?}", e)
         }
         other => panic!("Expected the start to time out: {:?}", other),
+    }
+    match client.get_session(session_id).await.unwrap() {
+        kallichore_api::GetSessionResponse::SessionDetails(s) => {
+            assert_eq!(s.status, kallichore_api::models::Status::Exited);
+            assert_eq!(s.process_id, None);
+        }
+        other => panic!("{:?}", other),
+    }
+}
+
+/// Startup code may run for longer than the connection timeout.
+#[tokio::test]
+async fn test_slow_startup_code() {
+    let Some(python_cmd) = get_python_executable().await else {
+        return;
+    };
+    if !is_ipykernel_available().await {
+        println!("Skipping: ipykernel not available");
+        return;
+    }
+    let server = TestServer::start().await;
+    let client = server.create_client().await;
+    let session_id = format!("slow-{}", Uuid::new_v4());
+    let mut session = create_test_session(session_id.clone(), &python_cmd);
+    session
+        .argv
+        .push("--IPKernelApp.exec_lines=import time; time.sleep(8)".to_string());
+    session.connection_timeout = Some(5);
+    create_session_with_client(&client, session).await;
+    match client.start_session(session_id).await.unwrap() {
+        kallichore_api::StartSessionResponse::Started(_) => {}
+        other => panic!("{:?}", other),
     }
 }
 

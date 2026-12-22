@@ -74,6 +74,17 @@ struct Operation {
     exit: AtomicBool,
 }
 
+impl Operation {
+    /// Stop clients from cancelling the operation. Returns `false` if one
+    /// already has.
+    fn commit(&self) -> bool {
+        // `on_attach` cancels under this lock
+        let _current = OPERATION.lock().unwrap();
+        self.cancellable.store(false, SeqCst);
+        !self.cancelled.load(SeqCst)
+    }
+}
+
 static OPERATION: Mutex<Option<Arc<Operation>>> = Mutex::new(None);
 
 /// The running operation; ending it without exiting clears it.
@@ -135,7 +146,7 @@ pub async fn shutdown_and_exit(
     run.0.exit.store(true, SeqCst);
     if let Some(reason) = suspend {
         log::info!("Suspending sessions before exiting ({})", reason);
-        suspend_all(
+        suspend_before_exit(
             &run.0,
             &models::SuspendAll::new(models::SuspendAllMode::BestEffort, reason),
         )
@@ -153,8 +164,12 @@ pub async fn suspend_all_request(
     let run = begin(sessions, req.reason != SuspendReason::User).map_err(|_| {
         super::SuspendError::InvalidState("A suspend-all or shutdown is already in progress".into())
     })?;
-    let (mut ok, mut result) = suspend_all(&run.0, req).await;
     let best_effort = req.mode == models::SuspendAllMode::BestEffort;
+    let (mut ok, mut result) = if best_effort && req.shutdown == Some(true) {
+        (true, suspend_before_exit(&run.0, req).await)
+    } else {
+        suspend_all(&run.0, req, false).await
+    };
     if run.0.exit.load(SeqCst) && !run.0.cancelled.load(SeqCst) {
         // A shutdown joined: the server is exiting, so save what can be saved
         // before the rest is stopped
@@ -164,23 +179,10 @@ pub async fn suspend_all_request(
         if best_effort {
             // Retrying a failed suspend could delay the exit by its timeouts;
             // a blocked one was never started
-            let blocked = result.results.iter();
-            let blocked = blocked.filter(|r| r.status == Outcome::Blocked);
-            rest.session_ids = Some(blocked.map(|r| r.session_id.clone()).collect());
+            rest.session_ids = Some(blocked(&result));
         }
-        let (_, second) = suspend_all(&run.0, &rest).await;
-        for r in second.results {
-            match result
-                .results
-                .iter_mut()
-                .find(|f| f.session_id == r.session_id)
-            {
-                Some(first) if first.status == Outcome::Suspended => {}
-                Some(first) => *first = r,
-                None => result.results.push(r),
-            }
-        }
-        result.cancelled = second.cancelled;
+        let second = suspend_before_exit(&run.0, &rest).await;
+        merge(&mut result, second);
         ok = true;
     }
     if req.shutdown == Some(true)
@@ -285,9 +287,54 @@ fn result(session: &KernelSession, status: Outcome) -> models::SessionSuspendRes
     models::SessionSuspendResult::new(session.connection.session_id.clone(), status)
 }
 
+fn blocked(result: &models::SuspendAllResult) -> Vec<String> {
+    let blocked = result
+        .results
+        .iter()
+        .filter(|r| r.status == Outcome::Blocked);
+    blocked.map(|r| r.session_id.clone()).collect()
+}
+
+/// Update `result` with the outcomes of a later pass.
+fn merge(result: &mut models::SuspendAllResult, later: models::SuspendAllResult) {
+    for r in later.results {
+        match result
+            .results
+            .iter_mut()
+            .find(|f| f.session_id == r.session_id)
+        {
+            Some(first) if first.status == Outcome::Suspended => {}
+            Some(first) => *first = r,
+            None => result.results.push(r),
+        }
+    }
+    result.cancelled = later.cancelled;
+}
+
+/// Suspend what can be saved (best effort) before the server exits.
+///
+/// The exit stops child processes whether or not their session is saved, so
+/// they don't block. Their sessions go last, once a client can no longer
+/// cancel the exit.
+async fn suspend_before_exit(op: &Operation, req: &models::SuspendAll) -> models::SuspendAllResult {
+    let (_, mut result) = suspend_all(op, req, false).await;
+    let blocked = blocked(&result);
+    if !blocked.is_empty() && op.commit() {
+        let mut rest = req.clone();
+        rest.session_ids = Some(blocked);
+        let (_, second) = suspend_all(op, &rest, true).await;
+        merge(&mut result, second);
+    }
+    result
+}
+
 /// Suspend the operation's sessions. Strict mode refuses (returning `false`)
 /// if any session has blockers; best effort suspends what it can.
-async fn suspend_all(op: &Operation, req: &models::SuspendAll) -> (bool, models::SuspendAllResult) {
+async fn suspend_all(
+    op: &Operation,
+    req: &models::SuspendAll,
+    allow_child_processes: bool,
+) -> (bool, models::SuspendAllResult) {
     let sessions = op.sessions.read().unwrap().clone();
     let mut targets = vec![];
     for session in sessions {
@@ -302,9 +349,7 @@ async fn suspend_all(op: &Operation, req: &models::SuspendAll) -> (bool, models:
     }
     let mut suspend = models::SuspendSession::new(req.reason);
     suspend.unserializable = Some(settings().unserializable);
-    // The exit stops child processes whether or not their session is saved
-    let exiting = req.shutdown == Some(true) || op.exit.load(SeqCst);
-    suspend.allow_child_processes = Some(exiting && req.mode == models::SuspendAllMode::BestEffort);
+    suspend.allow_child_processes = Some(allow_child_processes);
 
     if req.mode == models::SuspendAllMode::Strict {
         let mut refused = vec![];

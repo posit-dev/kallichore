@@ -563,12 +563,19 @@ impl KernelSession {
         if tokio::time::timeout(EXIT_TIMEOUT, exited).await.is_ok() {
             return;
         }
+        log::warn!(
+            "[session {}] Kernel did not exit after shutdown; killing it",
+            self.connection.session_id
+        );
+        self.kill_kernel().await;
+    }
+
+    /// Kill the kernel process, if there is one, and wait for it to exit.
+    pub async fn kill_kernel(&self) {
         let exited = self.exit_event.listen();
-        if let Some(pid) = self.state.read().await.process_id {
-            log::warn!(
-                "[session {}] Kernel did not exit after shutdown; killing it",
-                self.connection.session_id
-            );
+        // Read first, so that the lock isn't held while waiting for the exit
+        let pid = self.state.read().await.process_id;
+        if let Some(pid) = pid {
             crate::process_control::terminate(pid);
             let _ = tokio::time::timeout(EXIT_TIMEOUT, exited).await;
         }
