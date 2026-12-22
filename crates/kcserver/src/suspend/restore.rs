@@ -128,21 +128,23 @@ impl KernelSession {
             return Err(ResumeError::Startup(e));
         }
 
-        let path = store
-            .kernel_path(&id, &record.kernel_dir)
-            .map_err(|e| ResumeError::Failed(e.into()))?;
         let fail = |e: String| ResumeError::Failed(SuspendError::Failed(e));
-        let (msg_id, rx) = match self
-            .control_send(
-                "restore_request",
-                json!({ "version": 1, "action": "prepare", "path": path }),
-            )
-            .await
-        {
+        let sent = match store.kernel_path(&id, &record.kernel_dir) {
+            Ok(path) => self
+                .control_send(
+                    "restore_request",
+                    json!({ "version": 1, "action": "prepare", "path": path }),
+                )
+                .await
+                .map_err(|e| e.to_string()),
+            Err(e) => Err(e.to_string()),
+        };
+        let (msg_id, rx) = match sent {
             Ok(sent) => sent,
             Err(e) => {
                 self.stop_kernel().await;
-                return Err(fail(e.to_string()));
+                self.resume_failed(&e).await;
+                return Err(fail(e));
             }
         };
         let (reply_tx, reply_rx) = oneshot::channel();

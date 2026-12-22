@@ -15,8 +15,11 @@ use kcshared::{
     kernel_message::KernelMessage,
     websocket_message::WebsocketMessage,
 };
-use std::{str::FromStr, sync::Arc};
-use tokio::{select, sync::RwLock};
+use std::{pin::Pin, str::FromStr, sync::Arc};
+use tokio::{
+    select,
+    sync::{futures::Notified, Notify, RwLock},
+};
 use zeromq::{
     util::PeerIdentity, DealerSocket, Socket, SocketEvent, SocketOptions, SocketRecv, SocketSend,
     SubSocket, ZmqMessage,
@@ -44,7 +47,6 @@ pub struct ZmqWsProxy {
     pub closed: bool,
     pub ws_json_tx: Sender<WebsocketMessage>,
     pub ws_zmq_rx: Receiver<JupyterMessage>,
-    pub exit_event: Arc<Event>,
     pub disconnected_event: Arc<Event>,
     pub state: Arc<RwLock<KernelState>>,
     pub pending_iopub_messages: Vec<ZmqMessage>,
@@ -64,7 +66,7 @@ impl ZmqWsProxy {
     /// - `state`: The current state of the kernel
     /// - `ws_json_tx`: A channel to send JSON messages to the WebSocket
     /// - `ws_zmq_rx`: A channel to receive messages from the WebSocket
-    /// - `exit_event`: An event listener that notifies the proxy when the
+    /// - `exit_event`: An event that notifies the heartbeat monitor when the
     ///    kernel has exited
     pub fn new(
         connection_file: ConnectionFile,
@@ -72,7 +74,7 @@ impl ZmqWsProxy {
         state: Arc<RwLock<KernelState>>,
         ws_json_tx: Sender<WebsocketMessage>,
         ws_zmq_rx: Receiver<JupyterMessage>,
-        exit_event: Arc<Event>,
+        exit_event: Arc<Notify>,
     ) -> Self {
         let session_id = connection.session_id.clone();
         let disconnected_event = Arc::new(Event::new());
@@ -95,14 +97,13 @@ impl ZmqWsProxy {
                     "tcp://{}:{}",
                     connection_file.info.ip, connection_file.info.hb_port
                 ),
-                exit_event.clone(),
+                exit_event,
                 disconnected_event.clone(),
             ),
             connection_file,
             connection,
             ws_json_tx,
             ws_zmq_rx,
-            exit_event,
             disconnected_event,
             state,
             session_id: session_id.clone(),
@@ -333,7 +334,13 @@ impl ZmqWsProxy {
         }
     }
 
-    pub async fn listen(&mut self) -> Result<(), anyhow::Error> {
+    /// Forward messages until the kernel exits or disconnects.
+    ///
+    /// - `exited`: Resolves when the kernel exits
+    pub async fn listen(
+        &mut self,
+        mut exited: Pin<&mut Notified<'_>>,
+    ) -> Result<(), anyhow::Error> {
         let session_id = self.connection.session_id.clone();
         log::debug!(
             "[session {}] Starting ZeroMQ-WebSocket proxy",
@@ -449,7 +456,7 @@ impl ZmqWsProxy {
                         },
                     }
                 },
-                _ = self.exit_event.listen() => {
+                _ = &mut exited => {
                     // The kernel has exited; close the proxy
                     break;
                 },

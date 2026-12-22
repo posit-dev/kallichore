@@ -21,13 +21,13 @@ mod startup;
 mod utils;
 
 use std::sync::{Arc, Weak};
+use std::time::Duration;
 
 use async_channel::{Receiver, Sender};
 use chrono::{DateTime, Utc};
-use event_listener::Event;
 use kallichore_api::models::{self, StartupError};
 use kcshared::{jupyter_message::JupyterMessage, websocket_message::WebsocketMessage};
-use tokio::sync::RwLock;
+use tokio::sync::{Notify, RwLock};
 
 use crate::{
     connection_file::ConnectionFile, execution_history::RECENT_ENTRIES,
@@ -89,8 +89,10 @@ pub struct KernelSession {
     /// The channel to receive ZMQ messages from the kernel
     pub ws_zmq_rx: Receiver<JupyterMessage>,
 
-    /// The exit event; fires when the kernel process exits
-    pub exit_event: Arc<Event>,
+    /// The exit event; fires when the kernel process exits. A `Notify` woken
+    /// with `notify_waiters` reaches only those already waiting, so one
+    /// kernel's exit is never taken for its successor's.
+    pub exit_event: Arc<Notify>,
 
     /// The MCP server, whose endpoint the kernel is given when the session
     /// belongs to a registered workspace. Weak because the MCP server holds
@@ -145,7 +147,7 @@ impl KernelSession {
             started,
             #[cfg(windows)]
             interrupt_event_handle,
-            exit_event: Arc::new(Event::new()),
+            exit_event: Arc::new(Notify::new()),
             reserved_ports,
             mcp,
         };
@@ -356,10 +358,19 @@ impl KernelSession {
         };
 
         let startup_proxy_tx = startup_tx.clone();
+        // Kernels may run startup code between binding their sockets and
+        // answering, so allow much longer for the answer than the connection
+        let answer_timeout =
+            Duration::from_secs(self.model.connection_timeout.unwrap_or(30) as u64 * 10);
         tokio::spawn(async move {
             let connection = kernel.connection.clone();
             kernel
-                .start_zmq_proxy(connection_file.clone(), connection, startup_proxy_tx)
+                .start_zmq_proxy(
+                    connection_file.clone(),
+                    connection,
+                    startup_proxy_tx,
+                    Some(answer_timeout),
+                )
                 .await;
         });
 
@@ -371,6 +382,9 @@ impl KernelSession {
         let startup_result = startup_rx.recv().await;
         log::trace!("[session {}] Waiting complete", self.connection.session_id);
 
+        if matches!(startup_result, Ok(StartupStatus::ConnectionFailed(..))) {
+            self.kill_kernel().await;
+        }
         let result = coordinator.process_startup_result(startup_result)?;
 
         // Handle kernel info
@@ -398,6 +412,10 @@ impl KernelSession {
         if !lifecycle.wait_for_exit_and_signal().await {
             return Ok(());
         }
+
+        // Discard messages the old kernel never read, such as the shutdown
+        // request if it was stuck
+        while self.ws_zmq_rx.try_recv().is_ok() {}
 
         // Restart the kernel
         match self.start().await {
@@ -478,7 +496,8 @@ impl KernelSession {
             );
 
             kernel
-                .start_zmq_proxy(connection_file, connection, startup_tx)
+                // An adopted kernel may be busy, and answers once it's not
+                .start_zmq_proxy(connection_file, connection, startup_tx, None)
                 .await;
 
             log::debug!(
@@ -489,7 +508,7 @@ impl KernelSession {
             // Mark kernel as exited
             {
                 let mut state = kernel.state.write().await;
-                kernel.exit_event.notify(usize::MAX);
+                kernel.exit_event.notify_waiters();
                 state
                     .set_status(
                         models::Status::Exited,
@@ -637,11 +656,16 @@ impl KernelSession {
     /// lifetime. It's usually `self.connection`, but adopted kernels (see
     /// `connect`) sign with a key that isn't known until the adopting client
     /// supplies it, so callers pass a corrected connection in that case.
+    ///
+    /// `answer_timeout` limits the wait for the kernel's first reply once its
+    /// sockets are connected. A kernel that still answers heartbeats is given
+    /// longer.
     async fn start_zmq_proxy(
         &self,
         connection_file: ConnectionFile,
         connection: KernelConnection,
         status_tx: Sender<StartupStatus>,
+        answer_timeout: Option<Duration>,
     ) {
         use crate::{error::KSError, zmq_ws_proxy::ZmqWsProxy};
 
@@ -654,69 +678,65 @@ impl KernelSession {
             self.exit_event.clone(),
         );
 
-        // Wait for either the proxy to connect or for the session to exit
-        let connect_or_exit = async {
-            tokio::select! {
-                result = proxy.connect() => {
-                    match result {
-                        Ok(_) => Ok(()),
-                        Err(e) => Err(KSError::SessionConnectionFailed(e)),
-                    }
-                },
-                _ = self.exit_event.listen() => {
-                    Err(KSError::ExitedBeforeConnection)
+        // Listens for as long as the proxy runs, so that it can't miss the
+        // exit and go on to take messages meant for the session's next kernel
+        let exited = self.exit_event.notified();
+        tokio::pin!(exited);
+
+        let connection_timeout =
+            Duration::from_secs(self.model.connection_timeout.unwrap_or(30) as u64);
+
+        let connect = async {
+            tokio::time::timeout(connection_timeout, proxy.connect())
+                .await
+                .map_err(
+                    |_| KSError::SessionConnectionTimeout(connection_timeout.as_secs() as u32),
+                )?
+                .map_err(KSError::SessionConnectionFailed)?;
+            self.record_startup_processes().await;
+            let info = proxy.get_kernel_info();
+            let Some(limit) = answer_timeout else {
+                return info.await.map_err(KSError::SessionConnectionFailed);
+            };
+            tokio::pin!(info);
+            loop {
+                if let Ok(result) = tokio::time::timeout(limit, &mut info).await {
+                    return result.map_err(KSError::SessionConnectionFailed);
+                }
+                if self.state.read().await.status == models::Status::Offline {
+                    return Err(KSError::NoKernelInfo(anyhow::anyhow!(
+                        "no answer after {:?}",
+                        limit
+                    )));
                 }
             }
         };
 
-        let connection_timeout = self.model.connection_timeout.unwrap_or(30) as u64;
-
-        match tokio::time::timeout(
-            std::time::Duration::new(connection_timeout, 0),
-            connect_or_exit,
-        )
-        .await
-        {
-            Ok(Ok(())) => {
-                // Get kernel info
-                match proxy.get_kernel_info().await {
-                    Ok(info) => {
-                        let _ = status_tx.send(StartupStatus::Connected(info)).await;
-                    }
-                    Err(e) => {
-                        let error = KSError::SessionConnectionFailed(e);
-                        error.log();
-                        let output = self.consume_output_streams();
-                        let _ = status_tx
-                            .send(StartupStatus::ConnectionFailed(output, error))
-                            .await;
-                        return;
-                    }
-                }
+        // Wait for either the kernel to answer or for the session to exit
+        let result = tokio::select! {
+            result = connect => result,
+            _ = &mut exited => Err(KSError::ExitedBeforeConnection),
+        };
+        match result {
+            Ok(info) => {
+                let _ = status_tx.send(StartupStatus::Connected(info)).await;
             }
-            Ok(Err(e)) => {
+            Err(e) => {
                 e.log();
-                let output = self.consume_output_streams();
-                if matches!(e, KSError::SessionConnectionFailed(_)) {
+                // When the kernel exits, its output and exit event are left
+                // for the client
+                if !matches!(e, KSError::ExitedBeforeConnection) {
+                    let output = self.consume_output_streams();
                     let _ = status_tx
                         .send(StartupStatus::ConnectionFailed(output, e))
                         .await;
                 }
                 return;
             }
-            Err(_) => {
-                let error = KSError::SessionConnectionTimeout(connection_timeout as u32);
-                error.log();
-                let output = self.consume_output_streams();
-                let _ = status_tx
-                    .send(StartupStatus::ConnectionFailed(output, error))
-                    .await;
-                return;
-            }
         }
 
         // Listen for messages
-        match proxy.listen().await {
+        match proxy.listen(exited).await {
             Ok(_) => (),
             Err(e) => {
                 let error = KSError::ZmqProxyError(e);
@@ -738,6 +758,16 @@ impl KernelSession {
             self.connection.session_id,
             reserved_ports.len()
         );
+    }
+
+    /// Note the processes that launching the kernel took. The kernel's sockets
+    /// are up by now, but it has yet to run most of its startup code.
+    async fn record_startup_processes(&self) {
+        let mut state = self.state.write().await;
+        if let Some(pid) = state.process_id {
+            state.startup_processes =
+                crate::process_tree::get_process_tree(&self.connection.session_id, pid);
+        }
     }
 
     /// Collect any standard out and standard error messages that were sent

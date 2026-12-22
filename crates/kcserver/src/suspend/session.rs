@@ -80,7 +80,7 @@ impl KernelSession {
             estimate_bytes: None,
             object_count: None,
         };
-        let pid = {
+        let (pid, startup_processes) = {
             let state = self.state.read().await;
             match state.status {
                 models::Status::Suspending => {
@@ -108,11 +108,16 @@ impl KernelSession {
                     .push(blocker("busy", format!("The session is {}", state.status)));
                 return Ok(check);
             }
-            state.process_id.unwrap_or(0)
+            (
+                state.process_id.unwrap_or(0),
+                state.startup_processes.clone(),
+            )
         };
 
         if !req.allow_child_processes.unwrap_or(false) {
-            let children = crate::process_tree::get_process_tree(id, pid).len() - 1;
+            let children = crate::process_tree::get_process_tree(id, pid)
+                .difference(&startup_processes)
+                .count();
             if children > 0 {
                 check.blockers.push(blocker(
                     "child_processes",
@@ -547,7 +552,7 @@ impl KernelSession {
     /// Stop the kernel: ask it to shut down, then kill it if it is still there
     /// after 10 seconds.
     pub async fn stop_kernel(&self) {
-        let exited = self.exit_event.listen();
+        let exited = self.exit_event.notified();
         if matches!(
             self.state.read().await.status,
             models::Status::Exited | models::Status::Suspended | models::Status::Uninitialized
@@ -558,13 +563,23 @@ impl KernelSession {
         if tokio::time::timeout(EXIT_TIMEOUT, exited).await.is_ok() {
             return;
         }
-        let exited = self.exit_event.listen();
-        if let Some(pid) = self.state.read().await.process_id {
-            log::warn!(
-                "[session {}] Kernel did not exit after shutdown; killing it",
-                self.connection.session_id
-            );
-            crate::process_control::terminate(pid);
+        log::warn!(
+            "[session {}] Kernel did not exit after shutdown; killing it",
+            self.connection.session_id
+        );
+        self.kill_kernel().await;
+    }
+
+    /// Kill the kernel process, if there is one, and wait for it to exit. Its
+    /// descendants go too, since the process may be a launcher for the kernel.
+    pub async fn kill_kernel(&self) {
+        let exited = self.exit_event.notified();
+        // Read first, so that the lock isn't held while waiting for the exit
+        let pid = self.state.read().await.process_id;
+        if let Some(pid) = pid {
+            for pid in crate::process_tree::get_process_tree(&self.connection.session_id, pid) {
+                crate::process_control::terminate(pid);
+            }
             let _ = tokio::time::timeout(EXIT_TIMEOUT, exited).await;
         }
     }

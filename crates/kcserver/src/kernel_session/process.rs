@@ -9,7 +9,6 @@
 //! Child process management for kernel sessions.
 
 use async_channel::Sender;
-use event_listener::Event;
 use kallichore_api::models;
 use kcshared::{
     kernel_message::{KernelMessage, OutputStream},
@@ -17,7 +16,7 @@ use kcshared::{
 };
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncRead};
-use tokio::sync::RwLock;
+use tokio::sync::{Notify, RwLock};
 
 use crate::{error::KSError, kernel_state::KernelState, startup_status::StartupStatus};
 
@@ -30,7 +29,7 @@ pub struct ProcessMonitor {
     state: Arc<RwLock<KernelState>>,
 
     /// Event that fires when the process exits
-    exit_event: Arc<Event>,
+    exit_event: Arc<Notify>,
 
     /// Channel to send JSON messages to the WebSocket
     ws_json_tx: Sender<WebsocketMessage>,
@@ -41,7 +40,7 @@ impl ProcessMonitor {
     pub fn new(
         session_id: String,
         state: Arc<RwLock<KernelState>>,
-        exit_event: Arc<Event>,
+        exit_event: Arc<Notify>,
         ws_json_tx: Sender<WebsocketMessage>,
     ) -> Self {
         Self {
@@ -90,21 +89,16 @@ impl ProcessMonitor {
         // The kernel's accounting job has nothing left in it now.
         super::job_object::release_session_job(&self.session_id);
 
-        // Check the kernel state. If we were still in the Starting state when
-        // the process exited, that's bad.
-        {
-            let state = self.state.read().await;
-            if state.status == models::Status::Starting {
-                let output = consume_output();
-                startup_tx
-                    .send(StartupStatus::AbnormalExit(
-                        code,
-                        output,
-                        KSError::ProcessAbnormalExit(status),
-                    ))
-                    .await
-                    .expect("Failed to send startup status");
-            }
+        // The channel is open for as long as the start is waiting on the kernel
+        if !startup_tx.is_closed() {
+            let output = consume_output();
+            let _ = startup_tx
+                .send(StartupStatus::AbnormalExit(
+                    code,
+                    output,
+                    KSError::ProcessAbnormalExit(status),
+                ))
+                .await;
         }
 
         // We are now exited (or suspended); mark the kernel as such
@@ -118,7 +112,7 @@ impl ProcessMonitor {
         };
 
         // Notify anyone listening that the kernel has exited
-        self.exit_event.notify(usize::MAX);
+        self.exit_event.notify_waiters();
 
         if status == models::Status::Exited {
             let event = WebsocketMessage::Kernel(KernelMessage::Exited(code));

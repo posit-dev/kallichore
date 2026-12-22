@@ -7,8 +7,6 @@
 
 //! Suspending and resuming sessions, against `suspend_test_kernel.py`.
 
-#![cfg(unix)]
-
 #[path = "common/mod.rs"]
 mod common;
 
@@ -650,12 +648,22 @@ async fn wait_exit(server: &mut TestServer) {
     }
 }
 
+#[cfg(unix)]
 fn alive(pid: i32) -> bool {
     // SAFETY: kill(2) with signal 0 only checks the pid.
     #[allow(unsafe_code)]
     unsafe {
         libc::kill(pid, 0) == 0
     }
+}
+
+#[cfg(windows)]
+fn alive(pid: i32) -> bool {
+    let output = std::process::Command::new("tasklist")
+        .args(["/NH", "/FI", &format!("PID eq {}", pid)])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&output.stdout).contains(&format!(" {} ", pid))
 }
 
 fn record(store: &Path, id: &str) -> serde_json::Value {
@@ -686,6 +694,7 @@ async fn set_grace(client: &Client, seconds: i32) {
     }
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn test_shutdown_during_strict_suspend_all() {
     let Some(python) = python().await else { return };
@@ -782,6 +791,152 @@ async fn test_shutdown_request_suspends() {
     assert_eq!(execute(&client, &id, "print(a + 1)").await.trim(), "42");
 }
 
+/// Code that starts a child process.
+const SPAWN: &str = "import subprocess, sys\n\
+    child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])";
+
+#[tokio::test]
+async fn test_startup_processes_do_not_block_suspend() {
+    let Some(python) = python().await else { return };
+    let (_tmp, store) = store_dir();
+    let server = server(&store, &[]).await;
+    let client = server.create_client().await;
+    // Start the kernel through a launcher, as a venv does on Windows
+    let id = format!("suspend-{}", Uuid::new_v4());
+    let mut session = test_kernel_session(&id, &python, &[]);
+    // (which passes on the handles the kernel watches its parent with)
+    let launcher =
+        "import subprocess, sys; sys.exit(subprocess.call(sys.argv[1:], close_fds=False))";
+    session
+        .argv
+        .splice(0..0, [python.clone(), "-c".into(), launcher.into()]);
+    start(&client, session).await;
+
+    let mut req = suspend_req();
+    req.dry_run = Some(true);
+    let check = async |req: &SuspendSession| match client
+        .suspend_session(id.clone(), req.clone())
+        .await
+        .unwrap()
+    {
+        SuspendSessionResponse::DryRunResult(check) => check.blockers,
+        other => panic!("{:?}", other),
+    };
+    let blockers = check(&req).await;
+    assert!(blockers.is_empty(), "{:?}", blockers);
+
+    execute(&client, &id, SPAWN).await;
+    let blockers = check(&req).await;
+    assert_eq!(blockers.len(), 1, "{:?}", blockers);
+    assert_eq!(blockers[0].kind, "child_processes");
+    assert!(
+        blockers[0].message.contains("1 child process,"),
+        "{:?}",
+        blockers
+    );
+}
+
+/// Child processes of the user's startup code are not part of the launch.
+#[tokio::test]
+async fn test_startup_code_child_processes_block_suspend() {
+    let Some(python) = python().await else { return };
+    let (_tmp, store) = store_dir();
+    let server = server(&store, &[]).await;
+    let client = server.create_client().await;
+    let id = format!("suspend-{}", Uuid::new_v4());
+    let mut session = test_kernel_session(&id, &python, &[]);
+    session.argv.push(format!(
+        "--IPKernelApp.exec_lines=import time; time.sleep(2)\n{}",
+        SPAWN
+    ));
+    start(&client, session).await;
+    let mut req = suspend_req();
+    req.dry_run = Some(true);
+    match client.suspend_session(id, req).await.unwrap() {
+        SuspendSessionResponse::DryRunResult(check) => {
+            assert_eq!(check.blockers.len(), 1, "{:?}", check.blockers);
+            assert_eq!(check.blockers[0].kind, "child_processes");
+        }
+        other => panic!("{:?}", other),
+    }
+}
+
+/// A shutdown that a client cancels leaves child processes alone.
+#[tokio::test]
+async fn test_cancelled_shutdown_keeps_child_processes() {
+    let Some(python) = python().await else { return };
+    let (_tmp, store) = store_dir();
+    let (mut server, client, slow, _) =
+        shutdown_fixture(&python, &store, &[("SUSPEND_TEST_SAVE_DELAY", "3")]).await;
+    let parent = start_test_kernel(&client, &python, &[]).await;
+    execute(&client, &parent, SPAWN).await;
+
+    match client.shutdown_server(None).await.unwrap() {
+        ShutdownServerResponse::ShuttingDown(_) => {}
+        other => panic!("{:?}", other),
+    }
+    wait_for(&client, &slow, "suspending", |s| {
+        s.status == Status::Suspending
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let url = format!(
+        "ws://127.0.0.1:{}/sessions/{}/channels",
+        server.port(),
+        slow
+    );
+    let _ws = CommunicationChannel::create_websocket(&url).await.unwrap();
+    wait_for(&client, &slow, "idle", |s| s.status == Status::Idle).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(server.is_running());
+    let running = execute(&client, &parent, "print(child.poll())").await;
+    assert_eq!(running.trim(), "None");
+}
+
+#[tokio::test]
+async fn test_child_processes_do_not_block_shutdown_suspend() {
+    let Some(python) = python().await else { return };
+    let (_tmp, store) = store_dir();
+    let (mut server, client, id, _) = shutdown_fixture(&python, &store, &[]).await;
+    execute(&client, &id, SPAWN).await;
+
+    // They block while the server stays up
+    let mut req = SuspendAll::new(SuspendAllMode::BestEffort, SuspendReason::Shutdown);
+    match client.suspend_all(req.clone()).await.unwrap() {
+        SuspendAllResponse::Results(result) => {
+            let r = &result.results[0];
+            assert_eq!(r.status, SessionSuspendResultStatus::Blocked, "{:?}", r);
+            assert_eq!(r.blockers.as_ref().unwrap()[0].kind, "child_processes");
+        }
+        other => panic!("{:?}", other),
+    }
+
+    match client.shutdown_server(None).await.unwrap() {
+        ShutdownServerResponse::ShuttingDown(_) => {}
+        other => panic!("{:?}", other),
+    }
+    wait_exit(&mut server).await;
+    assert_eq!(record(&store, &id)["state"], "suspended");
+
+    // Resume in a new server, then exit through a suspend-all
+    let mut server = self::server(&store, &[]).await;
+    let client = server.create_client().await;
+    resume(&client, &id, None).await;
+    assert_eq!(execute(&client, &id, "print(a + b)").await.trim(), "3");
+    execute(&client, &id, SPAWN).await;
+    req.shutdown = Some(true);
+    match client.suspend_all(req).await.unwrap() {
+        SuspendAllResponse::Results(result) => {
+            let r = &result.results[0];
+            assert_eq!(r.status, SessionSuspendResultStatus::Suspended, "{:?}", r);
+        }
+        other => panic!("{:?}", other),
+    }
+    wait_exit(&mut server).await;
+    assert_eq!(record(&store, &id)["state"], "suspended");
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn test_sigterm_suspends() {
     let Some(python) = python().await else { return };
@@ -799,6 +954,34 @@ async fn test_sigterm_suspends() {
         (r["state"].as_str(), r["reason"].as_str()),
         (Some("suspended"), Some("shutdown"))
     );
+}
+
+/// A shutdown that can't be cancelled saves sessions with child processes
+/// alongside the others.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_sigterm_suspends_in_parallel() {
+    let Some(python) = python().await else { return };
+    let (_tmp, store) = store_dir();
+    let slow = [("SUSPEND_TEST_SAVE_DELAY", "3")];
+    let (mut server, client, id, _) = shutdown_fixture(&python, &store, &slow).await;
+    let parent = start_test_kernel(&client, &python, &slow).await;
+    execute(&client, &parent, SPAWN).await;
+    execute(&client, &parent, "a = 1").await;
+    // SAFETY: plain kill(2) on a pid we own.
+    #[allow(unsafe_code)]
+    unsafe {
+        libc::kill(server.pid() as i32, libc::SIGTERM);
+    }
+    wait_for(&client, &parent, "suspending", |s| {
+        s.status == Status::Suspending
+    })
+    .await;
+    assert_eq!(session(&client, &id).await.status, Status::Suspending);
+    wait_exit(&mut server).await;
+    for id in [&id, &parent] {
+        assert_eq!(record(&store, id)["state"], "suspended");
+    }
 }
 
 #[tokio::test]
@@ -828,7 +1011,7 @@ async fn test_no_client_grace() {
     let Some(python) = python().await else { return };
     let (_tmp, store) = store_dir();
     let (mut server, client, id, _) = shutdown_fixture(&python, &store, &[]).await;
-    let url = format!("ws://localhost:{}/sessions/{}/channels", server.port(), id);
+    let url = format!("ws://127.0.0.1:{}/sessions/{}/channels", server.port(), id);
     let ws = CommunicationChannel::create_websocket(&url).await.unwrap();
     set_grace(&client, 2).await;
 
@@ -854,13 +1037,52 @@ async fn test_no_client_grace_with_exit() {
     let client = server.create_client().await;
     let id = start_test_kernel(&client, &python, &[]).await;
     let pid = session(&client, &id).await.process_id.unwrap();
-    let url = format!("ws://localhost:{}/sessions/{}/channels", server.port(), id);
+    let url = format!("ws://127.0.0.1:{}/sessions/{}/channels", server.port(), id);
     let ws = CommunicationChannel::create_websocket(&url).await.unwrap();
     set_grace(&client, 2).await;
     drop(ws);
     wait_exit(&mut server).await;
     assert!(!alive(pid));
     assert!(!session_dir(&store, &id).exists());
+}
+
+#[tokio::test]
+async fn test_no_client_grace_waits_for_resume() {
+    let Some(python) = python().await else { return };
+    let (_tmp, store) = store_dir();
+    let server = server(&store, &[]).await;
+    let client = server.create_client().await;
+    let id = start_test_kernel(&client, &python, &[("SUSPEND_TEST_PREPARE_DELAY", "4")]).await;
+    suspend(&client, &id).await;
+    tokio::join!(resume(&client, &id, None), async {
+        // Once the resume is under way
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        set_grace(&client, 1).await;
+    });
+}
+
+#[tokio::test]
+async fn test_resume_finishes_without_its_client() {
+    let Some(python) = python().await else { return };
+    let (_tmp, store) = store_dir();
+    let server = server(&store, &[]).await;
+    let client = server.create_client().await;
+    let id = start_test_kernel(&client, &python, &[("SUSPEND_TEST_PREPARE_DELAY", "4")]).await;
+    execute(&client, &id, "a = 1").await;
+    suspend(&client, &id).await;
+
+    let gone = server.create_client().await;
+    let call = gone.resume_session(id.clone(), None);
+    assert!(tokio::time::timeout(Duration::from_secs(3), call)
+        .await
+        .is_err());
+    drop(gone);
+    wait_for(&client, &id, "prepared", |s| {
+        s.restore
+            .as_ref()
+            .is_some_and(|r| r.state == models::RestoreProgressState::Paused)
+    })
+    .await;
 }
 
 async fn reassign(
@@ -1031,7 +1253,7 @@ async fn test_partial_restore_ends_when_failures_are_dealt_with() {
     std::fs::write(file("c"), b"garbage").unwrap();
 
     resume(&client, &id, None).await;
-    let url = format!("ws://localhost:{}/sessions/{}/channels", server.port(), id);
+    let url = format!("ws://127.0.0.1:{}/sessions/{}/channels", server.port(), id);
     let mut ws = CommunicationChannel::create_websocket(&url).await.unwrap();
     restore_action(&client, &id, RestoreActionAction::Load, &[]).await;
     wait_for(&client, &id, "partial", |s| {
@@ -1235,7 +1457,7 @@ async fn test_no_execution_lost_after_saving() {
     let client = server.create_client().await;
     let id = start_test_kernel(&client, &python, &[("SUSPEND_TEST_EXIT_DELAY", "3")]).await;
     execute(&client, &id, "a = 1").await;
-    let url = format!("ws://localhost:{}/sessions/{}/channels", server.port(), id);
+    let url = format!("ws://127.0.0.1:{}/sessions/{}/channels", server.port(), id);
     let mut ws = CommunicationChannel::create_websocket(&url).await.unwrap();
 
     match client
@@ -1304,7 +1526,7 @@ async fn test_comm_traffic_does_not_block_suspend() {
     let client = server.create_client().await;
     let id = start_test_kernel(&client, &python, &[]).await;
     execute(&client, &id, "a = 1").await;
-    let url = format!("ws://localhost:{}/sessions/{}/channels", server.port(), id);
+    let url = format!("ws://127.0.0.1:{}/sessions/{}/channels", server.port(), id);
     let mut ws = CommunicationChannel::create_websocket(&url).await.unwrap();
 
     // The kernel is busy handling a comm_open for 3 seconds
@@ -1356,7 +1578,7 @@ async fn test_cancel_on_attach() {
     let (_tmp, store) = store_dir();
     let (mut server, client, id, _) =
         shutdown_fixture(&python, &store, &[("SUSPEND_TEST_SAVE_DELAY", "2")]).await;
-    let url = format!("ws://localhost:{}/sessions/{}/channels", server.port(), id);
+    let url = format!("ws://127.0.0.1:{}/sessions/{}/channels", server.port(), id);
 
     // POST /shutdown with the configured action (suspend)
     match client.shutdown_server(None).await.unwrap() {
@@ -1447,7 +1669,7 @@ async fn test_executions_held_while_suspending() {
     let client = server.create_client().await;
     let id = start_test_kernel(&client, &python, &[("SUSPEND_TEST_SAVE_DELAY", "1")]).await;
     execute(&client, &id, "a = 1\nb = 2").await;
-    let url = format!("ws://localhost:{}/sessions/{}/channels", server.port(), id);
+    let url = format!("ws://127.0.0.1:{}/sessions/{}/channels", server.port(), id);
     let mut ws = CommunicationChannel::create_websocket(&url).await.unwrap();
 
     match client
@@ -1487,7 +1709,7 @@ async fn test_control_status_does_not_release_queue() {
     let server = server(&store, &[]).await;
     let client = server.create_client().await;
     let id = start_test_kernel(&client, &python, &[]).await;
-    let url = format!("ws://localhost:{}/sessions/{}/channels", server.port(), id);
+    let url = format!("ws://127.0.0.1:{}/sessions/{}/channels", server.port(), id);
     let mut ws = CommunicationChannel::create_websocket(&url).await.unwrap();
 
     ws.send_message(&execute_msg("import time; time.sleep(3)"))

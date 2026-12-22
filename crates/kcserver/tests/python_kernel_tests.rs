@@ -382,6 +382,184 @@ async fn test_multiple_kernel_sessions() {
     drop(server);
 }
 
+/// A kernel that accepts connections but never answers fails to start.
+#[tokio::test]
+async fn test_unresponsive_kernel_times_out() {
+    let Some(python_cmd) = get_python_executable().await else {
+        return;
+    };
+    if !is_ipykernel_available().await {
+        println!("Skipping: ipykernel not available");
+        return;
+    }
+    let server = TestServer::start().await;
+    let client = server.create_client().await;
+    let session_id = format!("unresponsive-{}", Uuid::new_v4());
+    let mut session = create_test_session(session_id.clone(), &python_cmd);
+    session.argv = vec![
+        python_cmd,
+        concat!(env!("CARGO_MANIFEST_DIR"), "/tests/unresponsive_kernel.py").to_string(),
+        "{connection_file}".to_string(),
+    ];
+    session.connection_timeout = Some(3);
+    create_session_with_client(&client, session).await;
+
+    let start = client.start_session(session_id.clone());
+    match tokio::time::timeout(Duration::from_secs(60), start).await {
+        Ok(Ok(kallichore_api::StartSessionResponse::StartFailed(e))) => {
+            assert!(e.error.message.contains("no answer"), "{:?}", e)
+        }
+        other => panic!("Expected the start to time out: {:?}", other),
+    }
+    match client.get_session(session_id).await.unwrap() {
+        kallichore_api::GetSessionResponse::SessionDetails(s) => {
+            assert_eq!(s.status, kallichore_api::models::Status::Exited);
+            assert_eq!(s.process_id, None);
+        }
+        other => panic!("{:?}", other),
+    }
+}
+
+/// A session whose kernel is `unresponsive_kernel.py`, run with `args`.
+async fn unresponsive_session(args: &[&str]) -> Option<NewSession> {
+    let python_cmd = get_python_executable().await?;
+    if !is_ipykernel_available().await {
+        println!("Skipping: ipykernel not available");
+        return None;
+    }
+    let mut session = create_test_session(format!("unresponsive-{}", Uuid::new_v4()), &python_cmd);
+    session.argv = vec![
+        python_cmd,
+        concat!(env!("CARGO_MANIFEST_DIR"), "/tests/unresponsive_kernel.py").to_string(),
+        "{connection_file}".to_string(),
+    ];
+    session.argv.extend(args.iter().map(|a| a.to_string()));
+    Some(session)
+}
+
+/// A kernel that exits after going offline, but before answering, fails to
+/// start.
+#[tokio::test]
+async fn test_exit_while_offline_during_startup() {
+    let Some(session) = unresponsive_session(&["10"]).await else {
+        return;
+    };
+    let server = TestServer::start().await;
+    let client = server.create_client().await;
+    let session_id = session.session_id.clone();
+    create_session_with_client(&client, session).await;
+    let start = client.start_session(session_id);
+    match tokio::time::timeout(Duration::from_secs(40), start).await {
+        Ok(Ok(kallichore_api::StartSessionResponse::StartFailed(e))) => {
+            assert_eq!(e.exit_code, Some(1), "{:?}", e)
+        }
+        other => panic!("Expected the start to fail: {:?}", other),
+    }
+}
+
+/// When a start times out, a kernel started through a launcher is killed too.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_start_timeout_kills_launched_kernel() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let pid_file = tmp.path().join("pid");
+    let Some(mut session) = unresponsive_session(&["120", pid_file.to_str().unwrap()]).await else {
+        return;
+    };
+    let launcher = "import subprocess, sys; sys.exit(subprocess.call(sys.argv[1:]))";
+    let python_cmd = session.argv[0].clone();
+    session
+        .argv
+        .splice(0..0, [python_cmd, "-c".into(), launcher.into()]);
+    session.connection_timeout = Some(3);
+    let server = TestServer::start().await;
+    let client = server.create_client().await;
+    let session_id = session.session_id.clone();
+    create_session_with_client(&client, session).await;
+    match client.start_session(session_id).await.unwrap() {
+        kallichore_api::StartSessionResponse::StartFailed(_) => {}
+        other => panic!("Expected the start to time out: {:?}", other),
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let pid: i32 = std::fs::read_to_string(pid_file).unwrap().parse().unwrap();
+    // SAFETY: kill(2) with signal 0 only checks the pid.
+    #[allow(unsafe_code)]
+    let alive = unsafe { libc::kill(pid, 0) == 0 };
+    assert!(!alive, "kernel {} is still running", pid);
+}
+
+/// Restarting a kernel that is stuck starting up leaves its replacement
+/// running.
+#[tokio::test]
+async fn test_restart_stuck_kernel() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let pid_file = tmp.path().join("pid");
+    let Some(mut session) = unresponsive_session(&["120", pid_file.to_str().unwrap()]).await else {
+        return;
+    };
+    session.connection_timeout = Some(3);
+    let server = TestServer::start().await;
+    let client = server.create_client().await;
+    let session_id = session.session_id.clone();
+    create_session_with_client(&client, session).await;
+    let restart = async {
+        while !pid_file.exists() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        client.restart_session(session_id.clone(), None).await
+    };
+    let (start, restart) = tokio::join!(client.start_session(session_id.clone()), restart);
+    assert!(
+        matches!(
+            start,
+            Ok(kallichore_api::StartSessionResponse::StartFailed(_))
+        ),
+        "{:?}",
+        start
+    );
+    assert!(
+        matches!(
+            restart,
+            Ok(kallichore_api::RestartSessionResponse::Restarted(_))
+        ),
+        "{:?}",
+        restart
+    );
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    match client.get_session(session_id).await.unwrap() {
+        kallichore_api::GetSessionResponse::SessionDetails(s) => {
+            assert_eq!(s.status, kallichore_api::models::Status::Idle)
+        }
+        other => panic!("{:?}", other),
+    }
+}
+
+/// Startup code may run for longer than the answer timeout (ten times the
+/// connection timeout) as long as the kernel answers heartbeats.
+#[tokio::test]
+async fn test_slow_startup_code() {
+    let Some(python_cmd) = get_python_executable().await else {
+        return;
+    };
+    if !is_ipykernel_available().await {
+        println!("Skipping: ipykernel not available");
+        return;
+    }
+    let server = TestServer::start().await;
+    let client = server.create_client().await;
+    let session_id = format!("slow-{}", Uuid::new_v4());
+    let mut session = create_test_session(session_id.clone(), &python_cmd);
+    session
+        .argv
+        .push("--IPKernelApp.exec_lines=import time; time.sleep(35)".to_string());
+    session.connection_timeout = Some(3);
+    create_session_with_client(&client, session).await;
+    match client.start_session(session_id).await.unwrap() {
+        kallichore_api::StartSessionResponse::Started(_) => {}
+        other => panic!("{:?}", other),
+    }
+}
+
 #[cfg(unix)]
 /// Run a Python kernel test using domain socket transport
 async fn run_python_kernel_test_domain_socket(python_cmd: &str) {
