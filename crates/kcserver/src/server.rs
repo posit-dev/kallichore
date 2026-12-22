@@ -1064,6 +1064,17 @@ impl<C> Server<C> {
                 );
                 return;
             }
+            if state
+                .restore
+                .as_ref()
+                .is_some_and(|r| r.state == models::RestoreProgressState::Preparing)
+            {
+                log::debug!(
+                    "Session {} is resuming; server is not idle",
+                    session.connection.session_id
+                );
+                return;
+            }
             if state.connected {
                 log::debug!(
                     "Session {} has an active connection; server is not idle",

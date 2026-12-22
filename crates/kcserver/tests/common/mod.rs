@@ -13,7 +13,9 @@ pub mod test_utils;
 pub mod transport;
 
 use kallichore_api::{ApiNoContext, Client, ContextWrapperExt};
-use std::process::{Child, Command, Stdio};
+use std::fs::File;
+use std::io::{Read, Seek};
+use std::process::{Child, Command};
 use std::time::Duration;
 use swagger::{AuthData, ContextBuilder, EmptyContext, Push, XSpanIdString};
 use tokio::time::timeout;
@@ -85,7 +87,8 @@ impl ServerConfig {
     }
 }
 
-async fn create_server_process(config: ServerConfig) -> Child {
+/// Start a server, returning it and the file its output goes to.
+async fn create_server_process(config: ServerConfig) -> (Child, File) {
     // Try to use pre-built binary first, fall back to cargo run
     let binary_path = std::env::current_dir()
         .unwrap()
@@ -115,19 +118,18 @@ async fn create_server_process(config: ServerConfig) -> Child {
         c
     };
 
-    // Capture output for debugging if needed
-    cmd.stdout(Stdio::piped());
-    cmd.stderr(Stdio::piped());
+    let log = tempfile::tempfile().expect("Failed to create the server log");
+    cmd.stdout(log.try_clone().unwrap());
+    cmd.stderr(log.try_clone().unwrap());
+    cmd.env("RUST_LOG", "debug");
 
-    // Reduce log level for faster startup but still capture errors
-    cmd.env("RUST_LOG", "warn");
-
-    cmd.spawn().expect("Failed to start kcserver")
+    (cmd.spawn().expect("Failed to start kcserver"), log)
 }
 
 #[allow(dead_code)]
 pub struct TestServer {
     child: Child,
+    log: File,
     base_url: String,
     port: u16,
     mode: TestServerMode,
@@ -169,7 +171,7 @@ impl TestServer {
         // can take the port between choosing it and binding it.
         let handshake = HandshakeListener::create().await;
         let config = ServerConfig::tcp(handshake.path(), extra_args);
-        let child = create_server_process(config).await;
+        let (child, log) = create_server_process(config).await;
         let port = handshake
             .recv()
             .await
@@ -180,6 +182,7 @@ impl TestServer {
 
         let test_server = TestServer {
             child,
+            log,
             base_url,
             port,
             mode: TestServerMode::Http,
@@ -202,7 +205,7 @@ impl TestServer {
         let handshake_path = handshake.path().to_string();
 
         let config = ServerConfig::named_pipe(&handshake_path);
-        let child = create_server_process(config).await;
+        let (child, log) = create_server_process(config).await;
 
         // Await the connection details (including the main named pipe).
         let connection_info = handshake
@@ -220,6 +223,7 @@ impl TestServer {
 
         let test_server = TestServer {
             child,
+            log,
             base_url,
             port: 0, // Not used for named pipe mode
             mode: TestServerMode::NamedPipe,
@@ -247,7 +251,7 @@ impl TestServer {
         ));
 
         let config = ServerConfig::unix_socket(socket_path.to_str().unwrap());
-        let child = create_server_process(config).await;
+        let (child, log) = create_server_process(config).await;
 
         // Wait for the socket file to be created
         for _attempt in 0..100 {
@@ -261,6 +265,7 @@ impl TestServer {
 
         let test_server = TestServer {
             child,
+            log,
             base_url,
             port: 0, // Not used for domain socket mode
             mode: TestServerMode::DomainSocket,
@@ -442,5 +447,11 @@ impl TestServer {
 impl Drop for TestServer {
     fn drop(&mut self) {
         test_utils::stop_server(&mut self.child);
+        if std::thread::panicking() {
+            let mut log = vec![];
+            let _ = self.log.rewind();
+            let _ = self.log.read_to_end(&mut log);
+            println!("Server log:\n{}", String::from_utf8_lossy(&log));
+        }
     }
 }

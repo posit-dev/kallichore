@@ -654,18 +654,19 @@ impl KernelSession {
             self.exit_event.clone(),
         );
 
-        // Wait for either the proxy to connect or for the session to exit
+        // Listens for as long as the proxy runs, so that it can't miss the
+        // exit and go on to take messages meant for the session's next kernel
+        let mut exited = self.exit_event.listen();
+
+        // Wait for either the kernel to answer or for the session to exit
         let connect_or_exit = async {
+            let connect = async {
+                proxy.connect().await?;
+                proxy.get_kernel_info().await
+            };
             tokio::select! {
-                result = proxy.connect() => {
-                    match result {
-                        Ok(_) => Ok(()),
-                        Err(e) => Err(KSError::SessionConnectionFailed(e)),
-                    }
-                },
-                _ = self.exit_event.listen() => {
-                    Err(KSError::ExitedBeforeConnection)
-                }
+                result = connect => result.map_err(KSError::SessionConnectionFailed),
+                _ = &mut exited => Err(KSError::ExitedBeforeConnection),
             }
         };
 
@@ -677,22 +678,8 @@ impl KernelSession {
         )
         .await
         {
-            Ok(Ok(())) => {
-                // Get kernel info
-                match proxy.get_kernel_info().await {
-                    Ok(info) => {
-                        let _ = status_tx.send(StartupStatus::Connected(info)).await;
-                    }
-                    Err(e) => {
-                        let error = KSError::SessionConnectionFailed(e);
-                        error.log();
-                        let output = self.consume_output_streams();
-                        let _ = status_tx
-                            .send(StartupStatus::ConnectionFailed(output, error))
-                            .await;
-                        return;
-                    }
-                }
+            Ok(Ok(info)) => {
+                let _ = status_tx.send(StartupStatus::Connected(info)).await;
             }
             Ok(Err(e)) => {
                 e.log();
@@ -716,7 +703,7 @@ impl KernelSession {
         }
 
         // Listen for messages
-        match proxy.listen().await {
+        match proxy.listen(exited).await {
             Ok(_) => (),
             Err(e) => {
                 let error = KSError::ZmqProxyError(e);

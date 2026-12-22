@@ -382,6 +382,37 @@ async fn test_multiple_kernel_sessions() {
     drop(server);
 }
 
+/// A kernel that accepts connections but never answers fails to start.
+#[tokio::test]
+async fn test_unresponsive_kernel_times_out() {
+    let Some(python_cmd) = get_python_executable().await else {
+        return;
+    };
+    if !is_ipykernel_available().await {
+        println!("Skipping: ipykernel not available");
+        return;
+    }
+    let server = TestServer::start().await;
+    let client = server.create_client().await;
+    let session_id = format!("unresponsive-{}", Uuid::new_v4());
+    let mut session = create_test_session(session_id.clone(), &python_cmd);
+    session.argv = vec![
+        python_cmd,
+        concat!(env!("CARGO_MANIFEST_DIR"), "/tests/unresponsive_kernel.py").to_string(),
+        "{connection_file}".to_string(),
+    ];
+    session.connection_timeout = Some(3);
+    create_session_with_client(&client, session).await;
+
+    let start = client.start_session(session_id);
+    match tokio::time::timeout(Duration::from_secs(20), start).await {
+        Ok(Ok(kallichore_api::StartSessionResponse::StartFailed(e))) => {
+            assert!(e.error.message.contains("Timed out"), "{:?}", e)
+        }
+        other => panic!("Expected the start to time out: {:?}", other),
+    }
+}
+
 #[cfg(unix)]
 /// Run a Python kernel test using domain socket transport
 async fn run_python_kernel_test_domain_socket(python_cmd: &str) {

@@ -21,6 +21,7 @@ Environment variables make it misbehave on purpose:
 - SUSPEND_TEST_EXIT_DELAY: seconds to wait before exiting after a suspend.
 - SUSPEND_TEST_DIE_ON_SAVE: "1" to exit after saving the first object.
 - SUSPEND_TEST_ESTIMATE: the `estimate_bytes` to report.
+- SUSPEND_TEST_PREPARE_DELAY: seconds to wait before answering `prepare`.
 - SUSPEND_TEST_LOAD_DELAY: seconds to wait before loading each object.
 - SUSPEND_TEST_DIE_ON_LOAD: the name of an object whose load exits the kernel.
 """
@@ -258,6 +259,7 @@ class SuspendTestKernel(IPythonKernel):
             self.check_complete()
 
     def prepare(self, stream, ident, parent, path):
+        time.sleep(float(ENV("SUSPEND_TEST_PREPARE_DELAY", "0")))
         try:
             with open(os.path.join(path, "manifest.json")) as f:
                 manifest = json.load(f)

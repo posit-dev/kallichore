@@ -961,6 +961,21 @@ async fn test_no_client_grace_with_exit() {
     assert!(!session_dir(&store, &id).exists());
 }
 
+#[tokio::test]
+async fn test_no_client_grace_waits_for_resume() {
+    let Some(python) = python().await else { return };
+    let (_tmp, store) = store_dir();
+    let server = server(&store, &[]).await;
+    let client = server.create_client().await;
+    let id = start_test_kernel(&client, &python, &[("SUSPEND_TEST_PREPARE_DELAY", "4")]).await;
+    suspend(&client, &id).await;
+    tokio::join!(resume(&client, &id, None), async {
+        // Once the resume is under way
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        set_grace(&client, 1).await;
+    });
+}
+
 async fn reassign(
     client: &Client,
     id: &str,
