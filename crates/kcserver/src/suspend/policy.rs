@@ -155,10 +155,10 @@ pub async fn suspend_all_request(
     })?;
     let (mut ok, mut result) = suspend_all(&run.0, req).await;
     let best_effort = req.mode == models::SuspendAllMode::BestEffort;
-    if !best_effort && run.0.exit.load(SeqCst) && !run.0.cancelled.load(SeqCst) {
+    if run.0.exit.load(SeqCst) && !run.0.cancelled.load(SeqCst) {
         // A shutdown joined: the server is exiting, so save what can be saved
         // before the rest is stopped
-        log::info!("Shutdown during a strict suspend-all; suspending the rest best effort");
+        log::info!("Shutdown during a suspend-all; suspending the rest best effort");
         let mut rest = req.clone();
         rest.mode = models::SuspendAllMode::BestEffort;
         let (_, second) = suspend_all(&run.0, &rest).await;
@@ -295,6 +295,9 @@ async fn suspend_all(op: &Operation, req: &models::SuspendAll) -> (bool, models:
     }
     let mut suspend = models::SuspendSession::new(req.reason);
     suspend.unserializable = Some(settings().unserializable);
+    // The exit stops child processes whether or not their session is saved
+    let exiting = req.shutdown == Some(true) || op.exit.load(SeqCst);
+    suspend.allow_child_processes = Some(exiting && req.mode == models::SuspendAllMode::BestEffort);
 
     if req.mode == models::SuspendAllMode::Strict {
         let mut refused = vec![];
@@ -324,6 +327,15 @@ async fn suspend_all(op: &Operation, req: &models::SuspendAll) -> (bool, models:
             .map(|session| suspend_and_wait(op, session, &suspend)),
     )
     .await;
+    for r in results.iter().filter(|r| r.status != Outcome::Suspended) {
+        log::warn!(
+            "[session {}] Not suspended ({:?}): {:?} {:?}",
+            r.session_id,
+            r.status,
+            r.error,
+            r.blockers
+        );
+    }
     let mut result = models::SuspendAllResult::new(results);
     result.cancelled = Some(op.cancelled.load(SeqCst));
     (true, result)

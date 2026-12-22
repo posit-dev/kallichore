@@ -334,6 +334,7 @@ server sharing the directory. Without it every suspend endpoint returns `suspend
   every process (as Kubernetes does) reaches only the supervisor.
 - `--shutdown-action suspend` (or `shutdown_action` in the server configuration) makes every
   shutdown (idle timer, `POST /shutdown`, SIGINT/SIGTERM, and the no-client grace) suspend what it
-  can before exiting. A client attaching to a session being suspended automatically cancels the
+  can before exiting. Child processes do not block a best-effort suspend that ends in an exit, since
+  the exit stops them anyway. A client attaching to a session being suspended automatically cancels the
   operation and the exit, except after a signal.
 - Tests: `tests/suspend_test.rs`, against `tests/suspend_test_kernel.py`.

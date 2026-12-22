@@ -783,6 +783,50 @@ async fn test_shutdown_request_suspends() {
 }
 
 #[tokio::test]
+async fn test_child_processes_do_not_block_shutdown_suspend() {
+    const SPAWN: &str = "import subprocess\nchild = subprocess.Popen(['sleep', '60'])";
+    let Some(python) = python().await else { return };
+    let (_tmp, store) = store_dir();
+    let (mut server, client, id, _) = shutdown_fixture(&python, &store, &[]).await;
+    execute(&client, &id, SPAWN).await;
+
+    // They block while the server stays up
+    let mut req = SuspendAll::new(SuspendAllMode::BestEffort, SuspendReason::Shutdown);
+    match client.suspend_all(req.clone()).await.unwrap() {
+        SuspendAllResponse::Results(result) => {
+            let r = &result.results[0];
+            assert_eq!(r.status, SessionSuspendResultStatus::Blocked, "{:?}", r);
+            assert_eq!(r.blockers.as_ref().unwrap()[0].kind, "child_processes");
+        }
+        other => panic!("{:?}", other),
+    }
+
+    match client.shutdown_server(None).await.unwrap() {
+        ShutdownServerResponse::ShuttingDown(_) => {}
+        other => panic!("{:?}", other),
+    }
+    wait_exit(&mut server).await;
+    assert_eq!(record(&store, &id)["state"], "suspended");
+
+    // Resume in a new server, then exit through a suspend-all
+    let mut server = self::server(&store, &[]).await;
+    let client = server.create_client().await;
+    resume(&client, &id, None).await;
+    assert_eq!(execute(&client, &id, "print(a + b)").await.trim(), "3");
+    execute(&client, &id, SPAWN).await;
+    req.shutdown = Some(true);
+    match client.suspend_all(req).await.unwrap() {
+        SuspendAllResponse::Results(result) => {
+            let r = &result.results[0];
+            assert_eq!(r.status, SessionSuspendResultStatus::Suspended, "{:?}", r);
+        }
+        other => panic!("{:?}", other),
+    }
+    wait_exit(&mut server).await;
+    assert_eq!(record(&store, &id)["state"], "suspended");
+}
+
+#[tokio::test]
 async fn test_sigterm_suspends() {
     let Some(python) = python().await else { return };
     let (_tmp, store) = store_dir();
