@@ -5,7 +5,7 @@
 // Licensed under the Elastic License 2.0. See LICENSE.txt for license information.
 //
 
-//! Enumeration of the processes belonging to a kernel session.
+//! Enumeration and naming of the processes belonging to a kernel session.
 //!
 //! Each implementation walks only the session's own process tree; none of them
 //! enumerate the system process table.
@@ -15,6 +15,7 @@
 //! - Windows: the membership list of the session's job object
 
 use std::collections::HashSet;
+use std::path::PathBuf;
 
 /// Ceiling on how many processes we track per session, so a pathological
 /// process tree can't make us do unbounded work.
@@ -138,6 +139,79 @@ fn child_pids(pid: u32) -> Vec<u32> {
     }
 }
 
+/// Get the file name of the executable a process is running, if it can be read.
+pub fn process_name(pid: u32) -> Option<String> {
+    let path = executable_path(pid)?;
+    Some(path.file_name()?.to_string_lossy().into_owned())
+}
+
+/// Read the executable's path from `/proc/[pid]/exe`, or just its name from
+/// `/proc/[pid]/comm` if the link isn't readable.
+#[cfg(target_os = "linux")]
+fn executable_path(pid: u32) -> Option<PathBuf> {
+    std::fs::read_link(format!("/proc/{}/exe", pid))
+        .or_else(|_| {
+            std::fs::read_to_string(format!("/proc/{}/comm", pid))
+                .map(|name| PathBuf::from(name.trim_end()))
+        })
+        .ok()
+}
+
+/// Read the executable's path with `proc_pidpath()`.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn executable_path(pid: u32) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+
+    let mut buffer = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    // SAFETY: we tell the call the size of a buffer we just allocated, and it
+    // writes at most that many bytes.
+    let written = unsafe {
+        libc::proc_pidpath(
+            pid as libc::c_int,
+            buffer.as_mut_ptr() as *mut libc::c_void,
+            buffer.len() as u32,
+        )
+    };
+    if written <= 0 {
+        return None;
+    }
+    buffer.truncate(written as usize);
+    Some(std::ffi::OsString::from_vec(buffer).into())
+}
+
+/// Read the executable's path with `QueryFullProcessImageNameW()`.
+#[cfg(target_os = "windows")]
+#[allow(unsafe_code)]
+fn executable_path(pid: u32) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    // SAFETY: OpenProcess returns either a live handle or an error.
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    // The longest path Windows supports
+    let mut buffer = vec![0u16; 32768];
+    let mut length = buffer.len() as u32;
+    // SAFETY: the handle is live, and `length` is the size of the buffer.
+    let result = unsafe {
+        QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(buffer.as_mut_ptr()),
+            &mut length,
+        )
+    };
+    // SAFETY: the handle came from OpenProcess and is not used again.
+    let _ = unsafe { CloseHandle(handle) };
+    result.ok()?;
+    Some(std::ffi::OsString::from_wide(&buffer[..length as usize]).into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -146,6 +220,15 @@ mod tests {
     fn tree_contains_root() {
         let pid = std::process::id();
         assert!(get_process_tree("test", pid).contains(&pid));
+    }
+
+    #[test]
+    fn names_own_process() {
+        let exe = std::env::current_exe().unwrap();
+        assert_eq!(
+            process_name(std::process::id()).as_deref(),
+            exe.file_name().unwrap().to_str()
+        );
     }
 
     /// Windows discovers the tree through a job object that only kernel

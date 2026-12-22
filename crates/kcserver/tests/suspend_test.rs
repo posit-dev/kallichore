@@ -826,6 +826,7 @@ async fn test_startup_processes_do_not_block_suspend() {
     assert!(blockers.is_empty(), "{:?}", blockers);
 
     execute(&client, &id, SPAWN).await;
+    let child_pid = execute(&client, &id, "print(child.pid)").await;
     let blockers = check(&req).await;
     assert_eq!(blockers.len(), 1, "{:?}", blockers);
     assert_eq!(blockers[0].kind, "child_processes");
@@ -833,6 +834,14 @@ async fn test_startup_processes_do_not_block_suspend() {
         blockers[0].message.contains("1 child process,"),
         "{:?}",
         blockers
+    );
+    let objects = blockers[0].objects.as_ref().unwrap();
+    assert_eq!(objects.len(), 1, "{:?}", objects);
+    let suffix = format!(" [PID {}]", child_pid.trim());
+    assert!(
+        objects[0].to_lowercase().contains("python") && objects[0].ends_with(&suffix),
+        "{:?}",
+        objects
     );
 }
 

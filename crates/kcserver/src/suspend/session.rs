@@ -67,6 +67,23 @@ fn unserializable_of(req: &models::SuspendSession) -> &'static str {
     }
 }
 
+/// Describe processes by name and PID, summarizing all but the first few.
+fn describe_processes(pids: &[u32]) -> Vec<String> {
+    const MAX_DESCRIBED: usize = 5;
+    let mut described: Vec<String> = pids
+        .iter()
+        .take(MAX_DESCRIBED)
+        .map(|&pid| match crate::process_tree::process_name(pid) {
+            Some(name) => format!("{} [PID {}]", name, pid),
+            None => format!("PID {}", pid),
+        })
+        .collect();
+    if pids.len() > MAX_DESCRIBED {
+        described.push(format!("and {} more", pids.len() - MAX_DESCRIBED));
+    }
+    described
+}
+
 impl KernelSession {
     /// Check whether the session can be suspended now, without changing it.
     pub async fn suspend_check(
@@ -115,18 +132,23 @@ impl KernelSession {
         };
 
         if !req.allow_child_processes.unwrap_or(false) {
-            let children = crate::process_tree::get_process_tree(id, pid)
+            let mut children: Vec<u32> = crate::process_tree::get_process_tree(id, pid)
                 .difference(&startup_processes)
-                .count();
-            if children > 0 {
-                check.blockers.push(blocker(
-                    "child_processes",
-                    format!(
-                        "The session has {} child process{}, which will be stopped",
-                        children,
-                        if children == 1 { "" } else { "es" }
-                    ),
-                ));
+                .copied()
+                .collect();
+            if !children.is_empty() {
+                children.sort_unstable();
+                check.blockers.push(models::Blocker {
+                    objects: Some(describe_processes(&children)),
+                    ..blocker(
+                        "child_processes",
+                        format!(
+                            "The session has {} child process{}, which will be stopped",
+                            children.len(),
+                            if children.len() == 1 { "" } else { "es" }
+                        ),
+                    )
+                });
             }
         }
 
