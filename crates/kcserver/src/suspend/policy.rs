@@ -161,6 +161,13 @@ pub async fn suspend_all_request(
         log::info!("Shutdown during a suspend-all; suspending the rest best effort");
         let mut rest = req.clone();
         rest.mode = models::SuspendAllMode::BestEffort;
+        if best_effort {
+            // Retrying a failed suspend could delay the exit by its timeouts;
+            // a blocked one was never started
+            let blocked = result.results.iter();
+            let blocked = blocked.filter(|r| r.status == Outcome::Blocked);
+            rest.session_ids = Some(blocked.map(|r| r.session_id.clone()).collect());
+        }
         let (_, second) = suspend_all(&run.0, &rest).await;
         for r in second.results {
             match result
