@@ -314,10 +314,10 @@ fn merge(result: &mut models::SuspendAllResult, later: models::SuspendAllResult)
 /// Suspend what can be saved (best effort) before the server exits.
 ///
 /// The exit stops child processes whether or not their session is saved, so
-/// they don't block. Their sessions go last, once a client can no longer
-/// cancel the exit.
+/// they don't block. Their sessions wait until a client can no longer cancel
+/// the exit.
 async fn suspend_before_exit(op: &Operation, req: &models::SuspendAll) -> models::SuspendAllResult {
-    let (_, mut result) = suspend_all(op, req, false).await;
+    let (_, mut result) = suspend_all(op, req, !op.cancellable.load(SeqCst)).await;
     let blocked = blocked(&result);
     if !blocked.is_empty() && op.commit() {
         let mut rest = req.clone();

@@ -570,13 +570,16 @@ impl KernelSession {
         self.kill_kernel().await;
     }
 
-    /// Kill the kernel process, if there is one, and wait for it to exit.
+    /// Kill the kernel process, if there is one, and wait for it to exit. Its
+    /// descendants go too, since the process may be a launcher for the kernel.
     pub async fn kill_kernel(&self) {
         let exited = self.exit_event.listen();
         // Read first, so that the lock isn't held while waiting for the exit
         let pid = self.state.read().await.process_id;
         if let Some(pid) = pid {
-            crate::process_control::terminate(pid);
+            for pid in crate::process_tree::get_process_tree(&self.connection.session_id, pid) {
+                crate::process_control::terminate(pid);
+            }
             let _ = tokio::time::timeout(EXIT_TIMEOUT, exited).await;
         }
     }

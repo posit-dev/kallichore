@@ -90,21 +90,16 @@ impl ProcessMonitor {
         // The kernel's accounting job has nothing left in it now.
         super::job_object::release_session_job(&self.session_id);
 
-        // Check the kernel state. If we were still in the Starting state when
-        // the process exited, that's bad.
-        {
-            let state = self.state.read().await;
-            if state.status == models::Status::Starting {
-                let output = consume_output();
-                // Nobody is listening if the start has already failed
-                let _ = startup_tx
-                    .send(StartupStatus::AbnormalExit(
-                        code,
-                        output,
-                        KSError::ProcessAbnormalExit(status),
-                    ))
-                    .await;
-            }
+        // The channel is open for as long as the start is waiting on the kernel
+        if !startup_tx.is_closed() {
+            let output = consume_output();
+            let _ = startup_tx
+                .send(StartupStatus::AbnormalExit(
+                    code,
+                    output,
+                    KSError::ProcessAbnormalExit(status),
+                ))
+                .await;
         }
 
         // We are now exited (or suspended); mark the kernel as such

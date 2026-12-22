@@ -956,6 +956,34 @@ async fn test_sigterm_suspends() {
     );
 }
 
+/// A shutdown that can't be cancelled saves sessions with child processes
+/// alongside the others.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_sigterm_suspends_in_parallel() {
+    let Some(python) = python().await else { return };
+    let (_tmp, store) = store_dir();
+    let slow = [("SUSPEND_TEST_SAVE_DELAY", "3")];
+    let (mut server, client, id, _) = shutdown_fixture(&python, &store, &slow).await;
+    let parent = start_test_kernel(&client, &python, &slow).await;
+    execute(&client, &parent, SPAWN).await;
+    execute(&client, &parent, "a = 1").await;
+    // SAFETY: plain kill(2) on a pid we own.
+    #[allow(unsafe_code)]
+    unsafe {
+        libc::kill(server.pid() as i32, libc::SIGTERM);
+    }
+    wait_for(&client, &parent, "suspending", |s| {
+        s.status == Status::Suspending
+    })
+    .await;
+    assert_eq!(session(&client, &id).await.status, Status::Suspending);
+    wait_exit(&mut server).await;
+    for id in [&id, &parent] {
+        assert_eq!(record(&store, id)["state"], "suspended");
+    }
+}
+
 #[tokio::test]
 async fn test_idle_shutdown_suspends() {
     let Some(python) = python().await else { return };

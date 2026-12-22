@@ -412,6 +412,10 @@ impl KernelSession {
             return Ok(());
         }
 
+        // Discard messages the old kernel never read, such as the shutdown
+        // request if it was stuck
+        while self.ws_zmq_rx.try_recv().is_ok() {}
+
         // Restart the kernel
         match self.start().await {
             Ok(_) => {
