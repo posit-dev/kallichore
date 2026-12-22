@@ -176,7 +176,7 @@ impl TestServer {
             .expect("Failed to receive handshake payload")
             .port
             .expect("Missing port in handshake payload");
-        let base_url = format!("http://localhost:{}", port);
+        let base_url = format!("http://127.0.0.1:{}", port);
 
         let test_server = TestServer {
             child,

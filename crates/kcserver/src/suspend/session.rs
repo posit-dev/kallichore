@@ -80,7 +80,7 @@ impl KernelSession {
             estimate_bytes: None,
             object_count: None,
         };
-        let pid = {
+        let (pid, startup_processes) = {
             let state = self.state.read().await;
             match state.status {
                 models::Status::Suspending => {
@@ -108,11 +108,16 @@ impl KernelSession {
                     .push(blocker("busy", format!("The session is {}", state.status)));
                 return Ok(check);
             }
-            state.process_id.unwrap_or(0)
+            (
+                state.process_id.unwrap_or(0),
+                state.startup_processes.clone(),
+            )
         };
 
         if !req.allow_child_processes.unwrap_or(false) {
-            let children = crate::process_tree::get_process_tree(id, pid).len() - 1;
+            let children = crate::process_tree::get_process_tree(id, pid)
+                .difference(&startup_processes)
+                .count();
             if children > 0 {
                 check.blockers.push(blocker(
                     "child_processes",

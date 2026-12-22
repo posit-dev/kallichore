@@ -56,6 +56,11 @@ pub struct KernelState {
     /// The current process ID of the kernel, or None if the kernel is not running.
     pub process_id: Option<u32>,
 
+    /// The kernel's process tree when it became ready. Besides the kernel, on
+    /// Windows this has its console host, and the interpreter a venv's
+    /// `python.exe` launches.
+    pub startup_processes: HashSet<u32>,
+
     /// The execution queue for the kernel.
     pub execution_queue: ExecutionQueue,
 
@@ -139,6 +144,7 @@ impl KernelState {
             connected: false,
             restarting: false,
             process_id: None,
+            startup_processes: HashSet::new(),
             execution_queue: ExecutionQueue::new(),
             history: ExecutionHistory::default(),
             env_vars: session.env.clone(),
