@@ -805,6 +805,22 @@ async fn execute_in_background(server: &TestServer, client: &Client, id: &str, c
     wait_for(client, id, "busy", |s| s.status == Status::Busy).await;
 }
 
+fn release_file(store: &Path) -> PathBuf {
+    store.with_file_name("release")
+}
+
+/// Code that runs until `release` is called.
+fn until_released(store: &Path) -> String {
+    format!(
+        "import os, time\nwhile not os.path.exists({:?}): time.sleep(0.1)\n",
+        release_file(store)
+    )
+}
+
+fn release(store: &Path) {
+    std::fs::write(release_file(store), "").unwrap();
+}
+
 async fn shut_down(client: &Client) {
     match client.shutdown_server(None).await.unwrap() {
         ShutdownServerResponse::ShuttingDown(_) => {}
@@ -818,8 +834,8 @@ async fn test_shutdown_waits_for_busy_sessions() {
     let (_tmp, store) = store_dir();
     let (mut server, client, busy, _) = shutdown_fixture(&python, &store, &[]).await;
     let idle = start_test_kernel(&client, &python, &[]).await;
-    let code = "import time; time.sleep(4); a = 41";
-    execute_in_background(&server, &client, &busy, code).await;
+    let code = until_released(&store) + "a = 41";
+    execute_in_background(&server, &client, &busy, &code).await;
 
     // The idle session does not wait for the busy one
     shut_down(&client).await;
@@ -829,6 +845,7 @@ async fn test_shutdown_waits_for_busy_sessions() {
     .await;
     assert_eq!(session(&client, &busy).await.status, Status::Busy);
 
+    release(&store);
     wait_exit(&mut server).await;
     let server = self::server(&store, &[]).await;
     let client = server.create_client().await;
@@ -841,12 +858,14 @@ async fn test_attach_cancels_shutdown_waiting_for_busy_session() {
     let Some(python) = python().await else { return };
     let (_tmp, store) = store_dir();
     let (mut server, client, id, _) = shutdown_fixture(&python, &store, &[]).await;
-    execute_in_background(&server, &client, &id, "import time; time.sleep(3); a = 41").await;
+    let code = until_released(&store) + "a = 41";
+    execute_in_background(&server, &client, &id, &code).await;
     shut_down(&client).await;
     tokio::time::sleep(Duration::from_secs(1)).await;
 
     let url = format!("ws://127.0.0.1:{}/sessions/{}/channels", server.port(), id);
     let _ws = CommunicationChannel::create_websocket(&url).await.unwrap();
+    release(&store);
     wait_for(&client, &id, "idle", |s| s.status == Status::Idle).await;
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert!(server.is_running());
@@ -860,18 +879,10 @@ async fn waiting_shutdown(python: &str, store: &Path) -> (TestServer, Client, St
     // Or the server would exit for lack of clients
     set_grace(&client, 0).await;
     let busy = start_test_kernel(&client, python, &[]).await;
-    let code = format!(
-        "import os, time\nwhile not os.path.exists({:?}): time.sleep(0.1)",
-        release_file(store)
-    );
-    execute_in_background(&server, &client, &busy, &code).await;
+    execute_in_background(&server, &client, &busy, &until_released(store)).await;
     shut_down(&client).await;
     wait_for(&client, &id, "suspended", |s| s.status == Status::Suspended).await;
     (server, client, id, busy)
-}
-
-fn release_file(store: &Path) -> PathBuf {
-    store.with_file_name("release")
 }
 
 async fn assert_shutdown_cancelled(
@@ -880,7 +891,7 @@ async fn assert_shutdown_cancelled(
     store: &Path,
     busy: &str,
 ) {
-    std::fs::write(release_file(store), "").unwrap();
+    release(store);
     wait_for(client, busy, "idle", |s| s.status == Status::Idle).await;
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert!(server.is_running());
@@ -1009,11 +1020,12 @@ async fn test_shutdown_waits_for_code_started_meanwhile() {
     let (mut server, client, id, _) = shutdown_fixture(&python, &store, &[]).await;
     execute(&client, &id, SPAWN).await;
     let busy = start_test_kernel(&client, &python, &[]).await;
-    execute_in_background(&server, &client, &busy, "import time; time.sleep(4)").await;
+    execute_in_background(&server, &client, &busy, &until_released(&store)).await;
     shut_down(&client).await;
     tokio::time::sleep(Duration::from_secs(1)).await;
     let code = "import time; time.sleep(6); a = 41";
     execute_in_background(&server, &client, &id, code).await;
+    release(&store);
 
     wait_exit(&mut server).await;
     let server = self::server(&store, &[]).await;
@@ -2012,20 +2024,12 @@ async fn test_no_execution_lost_after_saving() {
         SuspendSessionResponse::SuspendStarted(_) => {}
         other => panic!("suspend: {:?}", other),
     }
-    // The kernel has written its state and is slow to exit
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while !std::fs::read_dir(session_dir(&store, &id))
-        .unwrap()
-        .flatten()
-        .any(|e| e.path().join("variables.json").exists())
-    {
-        assert!(Instant::now() < deadline);
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    let s = session(&client, &id).await;
+    // The suspend is recorded before the kernel, which is slow to exit, has gone
+    let s = wait_for(&client, &id, "saved", |s| {
+        s.suspend.as_ref().is_some_and(|i| i.disk_bytes.is_some())
+    })
+    .await;
     assert_eq!(s.status, Status::Suspending);
-    // The suspend is recorded before the kernel has gone
     let info = s.suspend.unwrap();
     assert!(info.disk_bytes.unwrap() > 0);
     assert_eq!(info.object_count, Some(1));
