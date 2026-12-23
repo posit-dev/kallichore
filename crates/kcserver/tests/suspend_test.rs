@@ -854,17 +854,33 @@ async fn test_attach_cancels_shutdown_waiting_for_busy_session() {
 }
 
 /// A server whose shutdown has suspended one session (whose ID is returned) and
-/// waits for another, busy one.
+/// waits for another, which is busy until `assert_shutdown_cancelled`.
 async fn waiting_shutdown(python: &str, store: &Path) -> (TestServer, Client, String, String) {
     let (server, client, id, _) = shutdown_fixture(python, store, &[]).await;
+    // Or the server would exit for lack of clients
+    set_grace(&client, 0).await;
     let busy = start_test_kernel(&client, python, &[]).await;
-    execute_in_background(&server, &client, &busy, "import time; time.sleep(5)").await;
+    let code = format!(
+        "import os, time\nwhile not os.path.exists({:?}): time.sleep(0.1)",
+        release_file(store)
+    );
+    execute_in_background(&server, &client, &busy, &code).await;
     shut_down(&client).await;
     wait_for(&client, &id, "suspended", |s| s.status == Status::Suspended).await;
     (server, client, id, busy)
 }
 
-async fn assert_shutdown_cancelled(server: &mut TestServer, client: &Client, busy: &str) {
+fn release_file(store: &Path) -> PathBuf {
+    store.with_file_name("release")
+}
+
+async fn assert_shutdown_cancelled(
+    server: &mut TestServer,
+    client: &Client,
+    store: &Path,
+    busy: &str,
+) {
+    std::fs::write(release_file(store), "").unwrap();
     wait_for(client, busy, "idle", |s| s.status == Status::Idle).await;
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert!(server.is_running());
@@ -876,7 +892,7 @@ async fn test_resume_cancels_waiting_shutdown() {
     let (_tmp, store) = store_dir();
     let (mut server, client, id, busy) = waiting_shutdown(&python, &store).await;
     resume(&client, &id, None).await;
-    assert_shutdown_cancelled(&mut server, &client, &busy).await;
+    assert_shutdown_cancelled(&mut server, &client, &store, &busy).await;
     assert_eq!(execute(&client, &id, "print(a + b)").await.trim(), "3");
 }
 
@@ -886,7 +902,7 @@ async fn test_start_cancels_waiting_shutdown() {
     let (_tmp, store) = store_dir();
     let (mut server, client, _, busy) = waiting_shutdown(&python, &store).await;
     let id = start_test_kernel(&client, &python, &[]).await;
-    assert_shutdown_cancelled(&mut server, &client, &busy).await;
+    assert_shutdown_cancelled(&mut server, &client, &store, &busy).await;
     assert_eq!(execute(&client, &id, "print(1)").await.trim(), "1");
 }
 
@@ -896,7 +912,7 @@ async fn test_restart_cancels_waiting_shutdown() {
     let (_tmp, store) = store_dir();
     let (mut server, client, id, busy) = waiting_shutdown(&python, &store).await;
     restart(&client, &id).await;
-    assert_shutdown_cancelled(&mut server, &client, &busy).await;
+    assert_shutdown_cancelled(&mut server, &client, &store, &busy).await;
     assert_eq!(execute(&client, &id, "print(1)").await.trim(), "1");
 }
 
@@ -920,7 +936,7 @@ async fn test_adopt_cancels_waiting_shutdown() {
         kallichore_api::AdoptSessionResponse::Adopted(_) => {}
         other => panic!("adopt: {:?}", other),
     }
-    assert_shutdown_cancelled(&mut server, &client, &busy).await;
+    assert_shutdown_cancelled(&mut server, &client, &store, &busy).await;
 }
 
 #[tokio::test]
@@ -931,7 +947,7 @@ async fn test_attach_before_start_cancels_waiting_shutdown() {
     let id = format!("new-{}", Uuid::new_v4());
     create_session_with_client(&client, test_kernel_session(&id, &python, &[])).await;
     let _ws = attach(&server, &id).await;
-    assert_shutdown_cancelled(&mut server, &client, &busy).await;
+    assert_shutdown_cancelled(&mut server, &client, &store, &busy).await;
 }
 
 /// A restart does not cancel a shutdown requested after it.

@@ -27,6 +27,7 @@ Environment variables make it misbehave on purpose:
 - SUSPEND_TEST_DIE_ON_LOAD: the name of an object whose load exits the kernel.
 """
 
+import _thread
 import asyncio
 import json
 import os
@@ -101,6 +102,13 @@ class SuspendTestKernel(IPythonKernel):
             except Exception:
                 names.append(name)
         return names
+
+    def _send_interrupt_children(self):
+        # ipykernel ignores interrupt messages on Windows
+        if os.name == "nt":
+            _thread.interrupt_main()
+        else:
+            super()._send_interrupt_children()
 
     # --- Suspend ---
 
