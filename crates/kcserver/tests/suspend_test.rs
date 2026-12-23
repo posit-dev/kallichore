@@ -791,6 +791,95 @@ async fn test_shutdown_request_suspends() {
     assert_eq!(execute(&client, &id, "print(a + 1)").await.trim(), "42");
 }
 
+/// Run `code`, which takes a while, and wait until the session is busy.
+async fn execute_in_background(server: &TestServer, client: &Client, id: &str, code: &str) {
+    let other = server.create_client().await;
+    let (session_id, req) = (id.to_string(), ExecuteRequest::new(code.to_string()));
+    tokio::spawn(async move {
+        let _ = other.execute_code(session_id, req).await;
+    });
+    wait_for(client, id, "busy", |s| s.status == Status::Busy).await;
+}
+
+async fn shut_down(client: &Client) {
+    match client.shutdown_server(None).await.unwrap() {
+        ShutdownServerResponse::ShuttingDown(_) => {}
+        other => panic!("{:?}", other),
+    }
+}
+
+#[tokio::test]
+async fn test_shutdown_waits_for_busy_sessions() {
+    let Some(python) = python().await else { return };
+    let (_tmp, store) = store_dir();
+    let (mut server, client, busy, _) = shutdown_fixture(&python, &store, &[]).await;
+    let idle = start_test_kernel(&client, &python, &[]).await;
+    let code = "import time; time.sleep(4); a = 41";
+    execute_in_background(&server, &client, &busy, code).await;
+
+    // The idle session does not wait for the busy one
+    shut_down(&client).await;
+    wait_for(&client, &idle, "suspended", |s| {
+        s.status == Status::Suspended
+    })
+    .await;
+    assert_eq!(session(&client, &busy).await.status, Status::Busy);
+
+    wait_exit(&mut server).await;
+    let server = self::server(&store, &[]).await;
+    let client = server.create_client().await;
+    resume(&client, &busy, None).await;
+    assert_eq!(execute(&client, &busy, "print(a + b)").await.trim(), "43");
+}
+
+#[tokio::test]
+async fn test_attach_cancels_shutdown_waiting_for_busy_session() {
+    let Some(python) = python().await else { return };
+    let (_tmp, store) = store_dir();
+    let (mut server, client, id, _) = shutdown_fixture(&python, &store, &[]).await;
+    execute_in_background(&server, &client, &id, "import time; time.sleep(3); a = 41").await;
+    shut_down(&client).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+
+    let url = format!("ws://127.0.0.1:{}/sessions/{}/channels", server.port(), id);
+    let _ws = CommunicationChannel::create_websocket(&url).await.unwrap();
+    wait_for(&client, &id, "idle", |s| s.status == Status::Idle).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(server.is_running());
+    assert_eq!(execute(&client, &id, "print(a + b)").await.trim(), "43");
+}
+
+#[tokio::test]
+async fn test_shutdown_ends_when_busy_kernel_dies() {
+    let Some(python) = python().await else { return };
+    let (_tmp, store) = store_dir();
+    let (mut server, client, id, _) = shutdown_fixture(&python, &store, &[]).await;
+    let code = "import os, time; time.sleep(3); os._exit(1)";
+    execute_in_background(&server, &client, &id, code).await;
+    shut_down(&client).await;
+    wait_exit(&mut server).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_sigterm_ends_wait_for_busy_session() {
+    let Some(python) = python().await else { return };
+    let (_tmp, store) = store_dir();
+    let (mut server, client, id, pid) = shutdown_fixture(&python, &store, &[]).await;
+    execute_in_background(&server, &client, &id, "import time; time.sleep(120)").await;
+    shut_down(&client).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(server.is_running());
+
+    // SAFETY: plain kill(2) on a pid we own.
+    #[allow(unsafe_code)]
+    unsafe {
+        libc::kill(server.pid() as i32, libc::SIGTERM);
+    }
+    wait_exit(&mut server).await;
+    assert!(!alive(pid));
+}
+
 /// Code that starts a child process.
 const SPAWN: &str = "import subprocess, sys\n\
     child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])";

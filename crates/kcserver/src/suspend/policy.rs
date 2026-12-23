@@ -72,9 +72,16 @@ struct Operation {
     cancelled: AtomicBool,
     /// Exit the server when it ends, unless cancelled.
     exit: AtomicBool,
+    /// Wait for busy sessions to finish running code, then suspend them, for
+    /// as long as clients can cancel the operation.
+    wait_for_busy: AtomicBool,
 }
 
 impl Operation {
+    fn waits_for_busy(&self) -> bool {
+        self.wait_for_busy.load(SeqCst) && self.cancellable.load(SeqCst)
+    }
+
     /// Stop clients from cancelling the operation. Returns `false` if one
     /// already has.
     fn commit(&self) -> bool {
@@ -110,13 +117,15 @@ fn begin(sessions: Sessions, cancellable: bool) -> Result<Running, Arc<Operation
         cancellable: AtomicBool::new(cancellable),
         cancelled: AtomicBool::new(false),
         exit: AtomicBool::new(false),
+        wait_for_busy: AtomicBool::new(false),
     });
     *current = Some(op.clone());
     Ok(Running(op))
 }
 
 /// Shut the server down: with `suspend`, suspend every running session that
-/// can be (best effort); then stop the remaining kernels and exit. If an
+/// can be (best effort), waiting for busy ones unless the shutdown cannot be
+/// cancelled; then stop the remaining kernels and exit. If an
 /// operation is already running, the server exits when it ends instead; a
 /// shutdown that cannot be cancelled runs itself if a client cancelled that
 /// operation.
@@ -146,6 +155,7 @@ pub async fn shutdown_and_exit(
     run.0.exit.store(true, SeqCst);
     if let Some(reason) = suspend {
         log::info!("Suspending sessions before exiting ({})", reason);
+        run.0.wait_for_busy.store(true, SeqCst);
         suspend_before_exit(
             &run.0,
             &models::SuspendAll::new(models::SuspendAllMode::BestEffort, reason),
@@ -209,7 +219,9 @@ pub async fn suspend_all_request(
 }
 
 /// A client attached to a session. If the session is being suspended
-/// automatically, cancel that suspend and the operation it belongs to.
+/// automatically, cancel that suspend and the operation it belongs to. An
+/// operation that waits for busy sessions is cancelled by a client attaching
+/// to any running session.
 pub async fn on_attach(state: &tokio::sync::RwLock<KernelState>) {
     let state = state.read().await;
     let automatic = state.status == models::Status::Suspending
@@ -217,10 +229,11 @@ pub async fn on_attach(state: &tokio::sync::RwLock<KernelState>) {
             .suspend_info
             .as_ref()
             .is_some_and(|info| info.reason != SuspendReason::User);
-    let Some(cancel) = state.suspend_cancel.as_ref().filter(|_| automatic) else {
-        return;
-    };
+    let cancel = state.suspend_cancel.as_ref().filter(|_| automatic);
     if let Some(op) = OPERATION.lock().unwrap().as_ref() {
+        if cancel.is_none() && !(op.waits_for_busy() && is_running(state.status)) {
+            return;
+        }
         if !op.cancellable.load(SeqCst) {
             log::info!(
                 "[session {}] Client attached during a shutdown that cannot be cancelled",
@@ -228,13 +241,19 @@ pub async fn on_attach(state: &tokio::sync::RwLock<KernelState>) {
             );
             return;
         }
+        log::info!(
+            "[session {}] Client attached; cancelling the shutdown or suspend-all",
+            state.session_id
+        );
         op.cancelled.store(true, SeqCst);
     }
-    log::info!(
-        "[session {}] Client attached; cancelling the automatic suspend",
-        state.session_id
-    );
-    cancel.notify_one();
+    if let Some(cancel) = cancel {
+        log::info!(
+            "[session {}] Client attached; cancelling the automatic suspend",
+            state.session_id
+        );
+        cancel.notify_one();
+    }
 }
 
 /// End an operation: exit if asked to, unless a client cancelled it.
@@ -401,12 +420,28 @@ async fn suspend_and_wait(
     req: &models::SuspendSession,
 ) -> models::SessionSuspendResult {
     let ours = session.state.read().await.status != models::Status::Suspending;
-    if ours {
+    let mut waiting = false;
+    while ours {
         if op.cancelled.load(SeqCst) {
             return result(session, Outcome::Cancelled);
         }
         match session.suspend(req).await {
-            Ok(check) if check.blockers.is_empty() => {}
+            Ok(check) if check.blockers.is_empty() => break,
+            // An exited kernel counts as busy too, but never becomes idle
+            Ok(check)
+                if op.waits_for_busy()
+                    && check.blockers.iter().any(|b| b.kind == "busy")
+                    && is_running(session.state.read().await.status) =>
+            {
+                if !waiting {
+                    log::info!(
+                        "[session {}] Busy; suspending it when it is idle",
+                        session.connection.session_id
+                    );
+                    waiting = true;
+                }
+                tokio::time::sleep(POLL).await;
+            }
             Ok(check) => {
                 let mut r = result(session, Outcome::Blocked);
                 r.blockers = Some(check.blockers);
