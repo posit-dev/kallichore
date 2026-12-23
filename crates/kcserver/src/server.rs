@@ -2110,6 +2110,9 @@ where
             .filter(|env| !env.is_empty())
             .cloned();
 
+        // Before the kernel exits or its snapshot is deleted
+        suspend::policy::on_start(&session.state).await;
+
         // Like a live restart, restarting a suspended or restoring session
         // discards its saved state
         let result = if status == models::Status::Suspended {

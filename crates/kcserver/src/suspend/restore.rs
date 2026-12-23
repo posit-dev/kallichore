@@ -121,7 +121,6 @@ impl KernelSession {
             state.suspend_info = Some(record.suspend_info());
             state.suspend_failure = None;
         }
-        super::policy::on_attach(&self.state).await;
 
         if let Err(e) = self.start().await {
             self.stop_kernel().await;

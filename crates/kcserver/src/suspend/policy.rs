@@ -107,7 +107,7 @@ impl Drop for Running {
 }
 
 /// Start an operation, or return the one already running.
-fn begin(sessions: Sessions, cancellable: bool) -> Result<Running, Arc<Operation>> {
+fn begin(sessions: Sessions, cancellable: bool, exit: bool) -> Result<Running, Arc<Operation>> {
     let mut current = OPERATION.lock().unwrap();
     if let Some(op) = current.as_ref() {
         return Err(op.clone());
@@ -116,7 +116,7 @@ fn begin(sessions: Sessions, cancellable: bool) -> Result<Running, Arc<Operation
         sessions,
         cancellable: AtomicBool::new(cancellable),
         cancelled: AtomicBool::new(false),
-        exit: AtomicBool::new(false),
+        exit: AtomicBool::new(exit),
         wait_for_busy: AtomicBool::new(false),
     });
     *current = Some(op.clone());
@@ -136,7 +136,7 @@ pub async fn shutdown_and_exit(
 ) {
     let mut joined = false;
     let run = loop {
-        match begin(sessions.clone(), cancellable) {
+        match begin(sessions.clone(), cancellable, true) {
             Ok(run) => break run,
             Err(op) => {
                 if !joined {
@@ -144,8 +144,12 @@ pub async fn shutdown_and_exit(
                     joined = true;
                 }
                 op.wait_for_busy.store(suspend.is_some(), SeqCst);
-                op.exit.store(true, SeqCst);
+                let exiting = op.exit.swap(true, SeqCst);
                 if cancellable {
+                    // Clients can cancel this exit, but not one already committed to
+                    if !exiting {
+                        op.cancellable.store(true, SeqCst);
+                    }
                     return;
                 }
                 op.cancellable.store(false, SeqCst);
@@ -153,7 +157,6 @@ pub async fn shutdown_and_exit(
             }
         }
     };
-    run.0.exit.store(true, SeqCst);
     if let Some(reason) = suspend {
         log::info!("Suspending sessions before exiting ({})", reason);
         run.0.wait_for_busy.store(true, SeqCst);
@@ -173,7 +176,7 @@ pub async fn suspend_all_request(
     sessions: Sessions,
     req: &models::SuspendAll,
 ) -> Result<(bool, models::SuspendAllResult), super::SuspendError> {
-    let run = begin(sessions, req.reason != SuspendReason::User).map_err(|_| {
+    let run = begin(sessions, req.reason != SuspendReason::User, false).map_err(|_| {
         super::SuspendError::InvalidState("A suspend-all or shutdown is already in progress".into())
     })?;
     let best_effort = req.mode == models::SuspendAllMode::BestEffort;
@@ -190,6 +193,9 @@ pub async fn suspend_all_request(
         log::info!("Shutdown during a suspend-all; suspending the rest best effort");
         let mut rest = req.clone();
         rest.mode = models::SuspendAllMode::BestEffort;
+        if rest.reason == SuspendReason::User {
+            rest.reason = SuspendReason::Shutdown;
+        }
         if run.0.wait_for_busy.load(SeqCst) {
             rest.session_ids = None;
         }
@@ -226,32 +232,41 @@ pub async fn suspend_all_request(
     Ok((ok, result))
 }
 
-/// A client attached to a session, or is resuming it. If the session is being
-/// suspended automatically, cancel that suspend and the operation it belongs
-/// to. An operation that waits for busy sessions is cancelled by a client
-/// attaching to any running session, or resuming one.
+/// A client attached to a session. If the session is being suspended
+/// automatically, cancel that suspend and the operation it belongs to. An
+/// operation that waits for busy sessions is cancelled by a client attaching to
+/// any running session.
 pub async fn on_attach(state: &tokio::sync::RwLock<KernelState>) {
     let state = state.read().await;
+    cancel_for_client(&state, is_running(state.status));
+}
+
+/// A client is starting, resuming or restarting a session, which cancels an
+/// operation that waits for busy sessions.
+pub async fn on_start(state: &tokio::sync::RwLock<KernelState>) {
+    cancel_for_client(&*state.read().await, true);
+}
+
+fn cancel_for_client(state: &KernelState, in_use: bool) {
     let automatic = state.status == models::Status::Suspending
         && state
             .suspend_info
             .as_ref()
             .is_some_and(|info| info.reason != SuspendReason::User);
     let cancel = state.suspend_cancel.as_ref().filter(|_| automatic);
-    let in_use = is_running(state.status) || state.restore.is_some();
     if let Some(op) = OPERATION.lock().unwrap().as_ref() {
         if cancel.is_none() && !(op.waits_for_busy() && in_use) {
             return;
         }
         if !op.cancellable.load(SeqCst) {
             log::info!(
-                "[session {}] Client attached during a shutdown that cannot be cancelled",
+                "[session {}] Client using the session during a shutdown that cannot be cancelled",
                 state.session_id
             );
             return;
         }
         log::info!(
-            "[session {}] Client attached; cancelling the shutdown or suspend-all",
+            "[session {}] Client using the session; cancelling the shutdown or suspend-all",
             state.session_id
         );
         op.cancelled.store(true, SeqCst);
@@ -466,7 +481,7 @@ async fn suspend_and_wait(
             return result(session, Outcome::Suspended);
         }
         if status == models::Status::Suspending
-            || (attempt.is_ok() && op.waits_for_busy() && session.will_be_idle().await)
+            || (op.waits_for_busy() && session.will_be_idle().await)
         {
             if !waiting {
                 log::info!(
@@ -494,7 +509,8 @@ async fn suspend_and_wait(
     }
     let mut cancel_sent = false;
     loop {
-        if !cancel_sent && op.cancelled.load(SeqCst) {
+        // Attaching doesn't cancel a suspend the user asked for
+        if !cancel_sent && op.cancelled.load(SeqCst) && req.reason != SuspendReason::User {
             let _ = session.cancel_suspend().await;
             cancel_sent = true;
         }
