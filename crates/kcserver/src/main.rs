@@ -244,9 +244,20 @@ struct Args {
 
     /// With suspend enabled: how many seconds to wait, once no client
     /// process is alive and no session is connected, before shutting down
-    /// as if idle. 0 never does.
+    /// as if idle. With --idle-suspend-seconds, also waits until no session is
+    /// running. 0 never does.
     #[arg(long, default_value_t = 30)]
     no_client_grace: u64,
+
+    /// With suspend enabled: how many seconds a session must be both idle and
+    /// disconnected before it is suspended. 0 never does.
+    #[arg(long, default_value_t = 0)]
+    idle_suspend_seconds: u64,
+
+    /// What to do with an idle, disconnected session that cannot be suspended:
+    /// `keep` leaves it running, `stop` saves what it can, or else stops it.
+    #[arg(long, default_value = "keep")]
+    idle_suspend_blocked: kallichore_api::models::BlockedAction,
 }
 
 #[derive(Subcommand, Debug)]
@@ -549,7 +560,9 @@ async fn main() {
         }
     }
     suspend::policy::update_settings(|s| {
-        s.no_client_grace = std::time::Duration::from_secs(args.no_client_grace)
+        s.no_client_grace = std::time::Duration::from_secs(args.no_client_grace);
+        s.idle_suspend = std::time::Duration::from_secs(args.idle_suspend_seconds);
+        s.idle_suspend_blocked = args.idle_suspend_blocked;
     });
 
     // Convert the transport to a server listener

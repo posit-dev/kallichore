@@ -14,7 +14,7 @@ To see how to make this your own, look here:
 [README]((https://openapi-generator.tech))
 
 - API version: 1.0.0
-- Build date: 2026-12-14T11:49:14.771853-08:00[America/Los_Angeles]
+- Build date: 2026-12-23T12:29:09.780154-08:00[America/Los_Angeles]
 - Generator version: 7.17.0
 
 For more information, please visit [https://posit.co](https://posit.co)
@@ -176,6 +176,7 @@ Method | HTTP request | Description
 ## Documentation For Models
 
  - [ActiveSession](docs/ActiveSession.md)
+ - [BlockedAction](docs/BlockedAction.md)
  - [Blocker](docs/Blocker.md)
  - [ClientHeartbeat](docs/ClientHeartbeat.md)
  - [ConnectionInfo](docs/ConnectionInfo.md)

@@ -1979,6 +1979,113 @@ async fn test_no_client_grace_with_nothing_running() {
     wait_exit(&mut server).await;
 }
 
+/// A server that suspends sessions after two idle, disconnected seconds.
+async fn idle_suspend_server(store: &Path, extra: &[&str]) -> TestServer {
+    let mut args = vec!["--idle-suspend-seconds", "2"];
+    args.extend_from_slice(extra);
+    server(store, &args).await
+}
+
+#[tokio::test]
+async fn test_idle_suspend() {
+    let Some(python) = python().await else { return };
+    let (_tmp, store) = store_dir();
+    let mut server = idle_suspend_server(&store, &["--no-client-grace", "0"]).await;
+    let client = server.create_client().await;
+    let connected = start_test_kernel(&client, &python, &[]).await;
+    let ws = attach(&server, &connected).await;
+    let busy = start_test_kernel(&client, &python, &[]).await;
+    execute_in_background(&server, &client, &busy, &until_released(&store)).await;
+    let idle = start_test_kernel(&client, &python, &[]).await;
+    execute(&client, &idle, "a = 1").await;
+
+    // Only the session that is both idle and disconnected
+    let s = wait_for(&client, &idle, "suspended", |s| {
+        s.status == Status::Suspended
+    })
+    .await;
+    assert_eq!(s.suspend.unwrap().reason, SuspendReason::Idle);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(session(&client, &connected).await.status, Status::Idle);
+    assert_eq!(session(&client, &busy).await.status, Status::Busy);
+
+    // The time since the client left counts, not only the time since code ran
+    drop(ws);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(session(&client, &connected).await.status, Status::Idle);
+    release(&store);
+    for id in [&connected, &busy] {
+        wait_for(&client, id, "suspended", |s| s.status == Status::Suspended).await;
+    }
+    assert!(server.is_running());
+    resume(&client, &idle, None).await;
+    assert_eq!(execute(&client, &idle, "print(a)").await.trim(), "1");
+}
+
+#[tokio::test]
+async fn test_idle_suspend_then_exit() {
+    let Some(python) = python().await else { return };
+    let (_tmp, store) = store_dir();
+    let mut server = idle_suspend_server(&store, &["--no-client-grace", "1"]).await;
+    let client = server.create_client().await;
+    let id = start_test_kernel(&client, &python, &[]).await;
+    execute_in_background(&server, &client, &id, &until_released(&store)).await;
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert!(server.is_running());
+
+    release(&store);
+    wait_exit(&mut server).await;
+    let r = record(&store, &id);
+    assert_eq!(
+        (r["state"].as_str(), r["reason"].as_str()),
+        (Some("suspended"), Some("idle"))
+    );
+}
+
+#[tokio::test]
+async fn test_idle_suspend_blocked() {
+    let Some(python) = python().await else { return };
+    let (_tmp, store) = store_dir();
+    let mut server = idle_suspend_server(&store, &["--no-client-grace", "1"]).await;
+    let client = server.create_client().await;
+    let too_big = [("SUSPEND_TEST_ESTIMATE", "1000000000000000")];
+    let id = start_test_kernel(&client, &python, &too_big).await;
+    let pid = session(&client, &id).await.process_id.unwrap();
+
+    // Kept by default, which also keeps the server
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert!(server.is_running());
+    assert_eq!(session(&client, &id).await.status, Status::Idle);
+
+    let mut config = models::ServerConfiguration::new();
+    config.idle_suspend_blocked = Some(models::BlockedAction::Stop);
+    match client.set_server_configuration(config).await.unwrap() {
+        SetServerConfigurationResponse::ConfigurationUpdated(_) => {}
+        other => panic!("configure: {:?}", other),
+    }
+    wait_exit(&mut server).await;
+    assert!(!alive(pid));
+    assert!(!session_dir(&store, &id).exists());
+}
+
+/// Stopping blocked sessions saves the ones that only child processes block.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_idle_suspend_stops_child_processes() {
+    let Some(python) = python().await else { return };
+    let (_tmp, store) = store_dir();
+    let mut server = idle_suspend_server(
+        &store,
+        &["--no-client-grace", "1", "--idle-suspend-blocked", "stop"],
+    )
+    .await;
+    let client = server.create_client().await;
+    let id = start_test_kernel(&client, &python, &[]).await;
+    execute(&client, &id, SPAWN).await;
+    wait_exit(&mut server).await;
+    assert_eq!(record(&store, &id)["state"], "suspended");
+}
+
 /// Collect the `ename` of every execute reply on `ws` for `wait`.
 async fn ws_replies(ws: &mut CommunicationChannel, wait: Duration) -> Vec<(String, String)> {
     let mut replies = vec![];

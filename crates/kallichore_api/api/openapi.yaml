@@ -1930,9 +1930,11 @@ components:
       type: object
     serverConfiguration:
       example:
+        idle_suspend_blocked: keep
         suspend_unserializable: skip
         resource_sample_interval_ms: 6
         no_client_grace_seconds: 5
+        idle_suspend_seconds: 2
         shutdown_action: exit
         suspend_max_bytes: 1
         resource_include_children: true
@@ -1974,8 +1976,16 @@ components:
         no_client_grace_seconds:
           description: "With suspend enabled (--suspend-dir): how long the server\
             \ waits, once no client process is alive and no session is connected,\
-            \ before shutting down as if idle (with its shutdown_action)"
+            \ before shutting down as if idle (with its shutdown_action). While idle_suspend_seconds\
+            \ is set, the server also waits until no session is running. 0 means never"
           type: integer
+        idle_suspend_seconds:
+          description: "With suspend enabled (--suspend-dir): how long a session must\
+            \ be both idle and disconnected before it is suspended. The server keeps\
+            \ running. 0 means never"
+          type: integer
+        idle_suspend_blocked:
+          $ref: "#/components/schemas/blockedAction"
       type: object
     mcpWorkspaceRegistration:
       properties:
@@ -2636,6 +2646,15 @@ components:
       - session_count
       - used_bytes
       type: object
+    blockedAction:
+      description: "What to do with an idle, disconnected session that cannot be suspended:\
+        \ `keep` leaves it running and tries again later, `stop` saves what it can,\
+        \ stopping child processes and skipping objects that cannot be saved, and\
+        \ stops the session if it still cannot be suspended"
+      enum:
+      - keep
+      - stop
+      type: string
     shutdownAction:
       description: "What the server does with running sessions when it shuts down:\
         \ `exit` stops them, `suspend` suspends them (best effort; sessions that cannot\

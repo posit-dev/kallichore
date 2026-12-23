@@ -665,6 +665,141 @@ impl std::convert::TryFrom<hyper::header::HeaderValue>
     }
 }
 
+/// What to do with an idle, disconnected session that cannot be suspended: `keep` leaves it running and tries again later, `stop` saves what it can, stopping child processes and skipping objects that cannot be saved, and stops the session if it still cannot be suspended
+/// Enumeration of values.
+/// Since this enum's variants do not hold data, we can easily define them as `#[repr(C)]`
+/// which helps with FFI.
+#[allow(non_camel_case_types)]
+#[repr(C)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize, Hash,
+)]
+#[cfg_attr(feature = "conversion", derive(frunk_enum_derive::LabelledGenericEnum))]
+pub enum BlockedAction {
+    #[serde(rename = "keep")]
+    Keep,
+    #[serde(rename = "stop")]
+    Stop,
+}
+
+impl std::fmt::Display for BlockedAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match *self {
+            BlockedAction::Keep => write!(f, "keep"),
+            BlockedAction::Stop => write!(f, "stop"),
+        }
+    }
+}
+
+impl std::str::FromStr for BlockedAction {
+    type Err = String;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match s {
+            "keep" => std::result::Result::Ok(BlockedAction::Keep),
+            "stop" => std::result::Result::Ok(BlockedAction::Stop),
+            _ => std::result::Result::Err(format!("Value not valid: {s}")),
+        }
+    }
+}
+
+// Methods for converting between header::IntoHeaderValue<BlockedAction> and hyper::header::HeaderValue
+
+#[cfg(any(feature = "client", feature = "server"))]
+impl std::convert::TryFrom<header::IntoHeaderValue<BlockedAction>> for hyper::header::HeaderValue {
+    type Error = String;
+
+    fn try_from(
+        hdr_value: header::IntoHeaderValue<BlockedAction>,
+    ) -> std::result::Result<Self, Self::Error> {
+        let hdr_value = hdr_value.to_string();
+        match hyper::header::HeaderValue::from_str(&hdr_value) {
+            std::result::Result::Ok(value) => std::result::Result::Ok(value),
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                "Invalid header value for BlockedAction - value: {hdr_value} is invalid {e}"
+            )),
+        }
+    }
+}
+
+#[cfg(any(feature = "client", feature = "server"))]
+impl std::convert::TryFrom<hyper::header::HeaderValue> for header::IntoHeaderValue<BlockedAction> {
+    type Error = String;
+
+    fn try_from(hdr_value: hyper::header::HeaderValue) -> std::result::Result<Self, Self::Error> {
+        match hdr_value.to_str() {
+            std::result::Result::Ok(value) => {
+                match <BlockedAction as std::str::FromStr>::from_str(value) {
+                    std::result::Result::Ok(value) => {
+                        std::result::Result::Ok(header::IntoHeaderValue(value))
+                    }
+                    std::result::Result::Err(err) => std::result::Result::Err(format!(
+                        "Unable to convert header value '{value}' into BlockedAction - {err}"
+                    )),
+                }
+            }
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                "Unable to convert header: {hdr_value:?} to string: {e}"
+            )),
+        }
+    }
+}
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<header::IntoHeaderValue<Vec<BlockedAction>>>
+    for hyper::header::HeaderValue
+{
+    type Error = String;
+
+    fn try_from(
+        hdr_values: header::IntoHeaderValue<Vec<BlockedAction>>,
+    ) -> std::result::Result<Self, Self::Error> {
+        let hdr_values: Vec<String> = hdr_values
+            .0
+            .into_iter()
+            .map(|hdr_value| hdr_value.to_string())
+            .collect();
+
+        match hyper::header::HeaderValue::from_str(&hdr_values.join(", ")) {
+            std::result::Result::Ok(hdr_value) => std::result::Result::Ok(hdr_value),
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                "Unable to convert {hdr_values:?} into a header - {e}",
+            )),
+        }
+    }
+}
+
+#[cfg(feature = "server")]
+impl std::convert::TryFrom<hyper::header::HeaderValue>
+    for header::IntoHeaderValue<Vec<BlockedAction>>
+{
+    type Error = String;
+
+    fn try_from(hdr_values: hyper::header::HeaderValue) -> std::result::Result<Self, Self::Error> {
+        match hdr_values.to_str() {
+            std::result::Result::Ok(hdr_values) => {
+                let hdr_values : std::vec::Vec<BlockedAction> = hdr_values
+                .split(',')
+                .filter_map(|hdr_value| match hdr_value.trim() {
+                    "" => std::option::Option::None,
+                    hdr_value => std::option::Option::Some({
+                        match <BlockedAction as std::str::FromStr>::from_str(hdr_value) {
+                            std::result::Result::Ok(value) => std::result::Result::Ok(value),
+                            std::result::Result::Err(err) => std::result::Result::Err(
+                                format!("Unable to convert header value '{hdr_value}' into BlockedAction - {err}"))
+                        }
+                    })
+                }).collect::<std::result::Result<std::vec::Vec<_>, String>>()?;
+
+                std::result::Result::Ok(header::IntoHeaderValue(hdr_values))
+            }
+            std::result::Result::Err(e) => std::result::Result::Err(format!(
+                "Unable to parse header: {hdr_values:?} as a string - {e}"
+            )),
+        }
+    }
+}
+
 /// Something that prevents a session from being suspended
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
 #[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
@@ -7757,10 +7892,19 @@ pub struct ServerConfiguration {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub suspend_unserializable: Option<models::UnserializableAction>,
 
-    /// With suspend enabled (--suspend-dir): how long the server waits, once no client process is alive and no session is connected, before shutting down as if idle (with its shutdown_action)
+    /// With suspend enabled (--suspend-dir): how long the server waits, once no client process is alive and no session is connected, before shutting down as if idle (with its shutdown_action). While idle_suspend_seconds is set, the server also waits until no session is running. 0 means never
     #[serde(rename = "no_client_grace_seconds")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub no_client_grace_seconds: Option<i32>,
+
+    /// With suspend enabled (--suspend-dir): how long a session must be both idle and disconnected before it is suspended. The server keeps running. 0 means never
+    #[serde(rename = "idle_suspend_seconds")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idle_suspend_seconds: Option<i32>,
+
+    #[serde(rename = "idle_suspend_blocked")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idle_suspend_blocked: Option<models::BlockedAction>,
 }
 
 impl ServerConfiguration {
@@ -7777,6 +7921,8 @@ impl ServerConfiguration {
             suspend_expire_days: None,
             suspend_unserializable: None,
             no_client_grace_seconds: None,
+            idle_suspend_seconds: None,
+            idle_suspend_blocked: None,
         }
     }
 }
@@ -7845,6 +7991,16 @@ impl std::fmt::Display for ServerConfiguration {
                     ]
                     .join(",")
                 }),
+            self.idle_suspend_seconds
+                .as_ref()
+                .map(|idle_suspend_seconds| {
+                    [
+                        "idle_suspend_seconds".to_string(),
+                        idle_suspend_seconds.to_string(),
+                    ]
+                    .join(",")
+                }),
+            // Skipping non-primitive type idle_suspend_blocked in query parameter serialization
         ];
 
         write!(
@@ -7876,6 +8032,8 @@ impl std::str::FromStr for ServerConfiguration {
             pub suspend_expire_days: Vec<i32>,
             pub suspend_unserializable: Vec<models::UnserializableAction>,
             pub no_client_grace_seconds: Vec<i32>,
+            pub idle_suspend_seconds: Vec<i32>,
+            pub idle_suspend_blocked: Vec<models::BlockedAction>,
         }
 
         let mut intermediate_rep = IntermediateRep::default();
@@ -7942,6 +8100,15 @@ impl std::str::FromStr for ServerConfiguration {
                     "no_client_grace_seconds" => intermediate_rep.no_client_grace_seconds.push(
                         <i32 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
                     ),
+                    #[allow(clippy::redundant_clone)]
+                    "idle_suspend_seconds" => intermediate_rep.idle_suspend_seconds.push(
+                        <i32 as std::str::FromStr>::from_str(val).map_err(|x| x.to_string())?,
+                    ),
+                    #[allow(clippy::redundant_clone)]
+                    "idle_suspend_blocked" => intermediate_rep.idle_suspend_blocked.push(
+                        <models::BlockedAction as std::str::FromStr>::from_str(val)
+                            .map_err(|x| x.to_string())?,
+                    ),
                     _ => {
                         return std::result::Result::Err(
                             "Unexpected key while parsing ServerConfiguration".to_string(),
@@ -7972,6 +8139,8 @@ impl std::str::FromStr for ServerConfiguration {
             suspend_expire_days: intermediate_rep.suspend_expire_days.into_iter().next(),
             suspend_unserializable: intermediate_rep.suspend_unserializable.into_iter().next(),
             no_client_grace_seconds: intermediate_rep.no_client_grace_seconds.into_iter().next(),
+            idle_suspend_seconds: intermediate_rep.idle_suspend_seconds.into_iter().next(),
+            idle_suspend_blocked: intermediate_rep.idle_suspend_blocked.into_iter().next(),
         })
     }
 }

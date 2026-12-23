@@ -84,8 +84,8 @@ use kallichore_api::{
 use kallichore_api::{
     CancelSuspendResponse, GetSuspendStoreResponse, GetSuspendedVariablesResponse,
     ReassignSessionResponse, RestoreSessionResponse, ResumeSessionResponse,
-    UpdateClientMetadataResponse,
     SetServerConfigurationResponse, SuspendAllResponse, SuspendSessionResponse,
+    UpdateClientMetadataResponse,
 };
 use kcshared::{
     handshake_protocol::{HandshakeStatus, HandshakeVersion},
@@ -894,6 +894,7 @@ impl<C> Server<C> {
         idle_shutdown_hours: Arc<RwLock<Option<u16>>>,
         mut idle_config_update_rx: mpsc::Receiver<Option<u16>>,
     ) {
+        tokio::spawn(suspend::policy::idle_suspend_task(all_sessions.clone()));
         tokio::spawn(async move {
             // Mark the start time of the idle poll task
             let start_time = std::time::Instant::now();
@@ -980,11 +981,15 @@ impl<C> Server<C> {
                     _ = grace_tick.tick() => {
                         let client_alive = client_pid > 1 && process_control::is_running(client_pid);
                         let sessions = { all_sessions.read().unwrap().clone() };
-                        let grace = suspend::policy::settings().no_client_grace;
+                        let settings = suspend::policy::settings();
+                        let grace = settings.no_client_grace;
                         if client_alive
                             || grace.is_zero()
                             || suspend::store().is_none()
                             || !Self::unattended(&sessions).await
+                            // Sessions are suspended one by one as they become idle
+                            || (!settings.idle_suspend.is_zero()
+                                && suspend::policy::any_running(&sessions).await)
                         {
                             client_seen = std::time::Instant::now();
                             continue;
@@ -1158,6 +1163,11 @@ impl<C> Server<C> {
             .map(u64::try_from)
             .transpose()
             .map_err(|_| invalid("no_client_grace_seconds must be non-negative"))?;
+        let idle_suspend = config
+            .idle_suspend_seconds
+            .map(u64::try_from)
+            .transpose()
+            .map_err(|_| invalid("idle_suspend_seconds must be non-negative"))?;
         if let Some(dir) = &config.suspend_dir {
             suspend::relocate(PathBuf::from(dir)).map_err(|e| e.to_model())?;
         }
@@ -1177,6 +1187,12 @@ impl<C> Server<C> {
             }
             if let Some(secs) = grace {
                 s.no_client_grace = std::time::Duration::from_secs(secs);
+            }
+            if let Some(secs) = idle_suspend {
+                s.idle_suspend = std::time::Duration::from_secs(secs);
+            }
+            if let Some(action) = config.idle_suspend_blocked {
+                s.idle_suspend_blocked = action;
             }
         });
         Ok(())
@@ -2796,6 +2812,8 @@ where
                     suspend_expire_days: enabled.then_some(settings.expire_days as i32),
                     suspend_unserializable: enabled.then_some(settings.unserializable),
                     no_client_grace_seconds: Some(settings.no_client_grace.as_secs() as i32),
+                    idle_suspend_seconds: Some(settings.idle_suspend.as_secs() as i32),
+                    idle_suspend_blocked: Some(settings.idle_suspend_blocked),
                 }
             }),
         )

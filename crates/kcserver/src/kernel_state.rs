@@ -40,6 +40,9 @@ pub struct KernelState {
     /// Whether the kernel is connected to a client.
     pub connected: bool,
 
+    /// The time at which a client last connected or disconnected.
+    pub connection_changed: std::time::Instant,
+
     /// Whether the kernel is currently restarting. This flag triggers an automatic
     /// startup after the kernel exits for restart.
     pub restarting: bool,
@@ -145,6 +148,7 @@ impl KernelState {
             status: models::Status::Uninitialized,
             working_directory,
             connected: false,
+            connection_changed: std::time::Instant::now(),
             restarting: false,
             process_id: None,
             startup_processes: HashSet::new(),
@@ -187,6 +191,7 @@ impl KernelState {
 
     pub async fn set_connected(&mut self, connected: bool) {
         self.connected = connected;
+        self.connection_changed = std::time::Instant::now();
         self.nudge_idle().await;
     }
 

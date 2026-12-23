@@ -9,12 +9,13 @@
 //! Suspending several sessions at once (plan decision D11), and what the
 //! server does with its sessions when it shuts down.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use kallichore_api::models::{
-    self, SessionSuspendResultStatus as Outcome, ShutdownAction, SuspendReason,
+    self, BlockedAction, SessionSuspendResultStatus as Outcome, ShutdownAction, SuspendReason,
     UnserializableAction,
 };
 
@@ -23,6 +24,9 @@ use crate::kernel_session::KernelSession;
 use crate::kernel_state::KernelState;
 
 const POLL: Duration = Duration::from_millis(100);
+const IDLE_POLL: Duration = Duration::from_secs(1);
+/// The longest wait before trying again to suspend an idle session.
+const IDLE_RETRY: Duration = Duration::from_secs(600);
 
 type Sessions = Arc<RwLock<Vec<KernelSession>>>;
 
@@ -34,6 +38,11 @@ pub struct Settings {
     pub unserializable: UnserializableAction,
     pub expire_days: u32,
     pub no_client_grace: Duration,
+    /// How long a session is idle and disconnected before it is suspended;
+    /// zero means never.
+    pub idle_suspend: Duration,
+    /// What to do with a session that can't be suspended then.
+    pub idle_suspend_blocked: BlockedAction,
 }
 
 static SETTINGS: RwLock<Settings> = RwLock::new(Settings {
@@ -41,6 +50,8 @@ static SETTINGS: RwLock<Settings> = RwLock::new(Settings {
     unserializable: UnserializableAction::Skip,
     expire_days: 0,
     no_client_grace: Duration::from_secs(30),
+    idle_suspend: Duration::ZERO,
+    idle_suspend_blocked: BlockedAction::Keep,
 });
 
 pub fn settings() -> Settings {
@@ -81,6 +92,17 @@ struct Operation {
 }
 
 impl Operation {
+    fn new(sessions: Sessions, cancellable: bool, exit: bool) -> Self {
+        Operation {
+            sessions,
+            cancellable: AtomicBool::new(cancellable),
+            cancelled: AtomicBool::new(false),
+            committed: AtomicBool::new(false),
+            exit: AtomicBool::new(exit),
+            wait_for_busy: AtomicBool::new(false),
+        }
+    }
+
     fn waits_for_busy(&self) -> bool {
         self.wait_for_busy.load(SeqCst) && self.cancellable.load(SeqCst)
     }
@@ -141,14 +163,7 @@ fn begin(
         join(op);
         return Err(op.clone());
     }
-    let op = Arc::new(Operation {
-        sessions,
-        cancellable: AtomicBool::new(cancellable),
-        cancelled: AtomicBool::new(false),
-        committed: AtomicBool::new(false),
-        exit: AtomicBool::new(exit),
-        wait_for_busy: AtomicBool::new(false),
-    });
+    let op = Arc::new(Operation::new(sessions, cancellable, exit));
     *current = Some(op.clone());
     Ok(Running(op))
 }
@@ -320,20 +335,113 @@ async fn finish(run: Running) {
         tokio::time::sleep(Duration::from_secs(1)).await;
     } else {
         log::info!("Shutting down {} running sessions", running.len());
-        // A session resumed from a snapshot has moved on from it, so the
-        // snapshot must not be resumed again
-        for session in &running {
-            if session.state.read().await.restore.is_some() {
-                session.restore_finished().await;
-            }
-        }
-        futures::future::join_all(running.iter().map(|s| s.stop_kernel())).await;
+        futures::future::join_all(running.iter().map(stop)).await;
     }
     if let Some(f) = BEFORE_EXIT.lock().unwrap().take() {
         f();
     }
     log::info!("All sessions have exited; exiting Kallichore server.");
     std::process::exit(0);
+}
+
+/// Stop a session without saving it.
+async fn stop(session: &KernelSession) {
+    // A session resumed from a snapshot has moved on from it, so the snapshot
+    // must not be resumed again
+    if session.state.read().await.restore.is_some() {
+        session.restore_finished().await;
+    }
+    session.stop_kernel().await;
+}
+
+/// Suspend each session that has been idle and disconnected for the
+/// `idle_suspend` setting, for as long as the server runs.
+pub async fn idle_suspend_task(sessions: Sessions) {
+    // When to try each session that is due again
+    let mut next_try: HashMap<String, Instant> = HashMap::new();
+    loop {
+        tokio::time::sleep(IDLE_POLL).await;
+        let after = settings().idle_suspend;
+        if after.is_zero() || store().is_none() || OPERATION.lock().unwrap().is_some() {
+            continue;
+        }
+        let all = sessions.read().unwrap().clone();
+        let mut due = HashSet::new();
+        for session in all {
+            let idle = session.state.read().await.idle_since;
+            if !idle.is_some_and(|i| i.elapsed() >= after)
+                || !is_detached_for(&session, after).await
+            {
+                continue;
+            }
+            let id = session.connection.session_id.clone();
+            due.insert(id.clone());
+            let now = Instant::now();
+            if next_try.get(&id).is_some_and(|at| *at > now) {
+                continue;
+            }
+            next_try.insert(id, now + after.min(IDLE_RETRY));
+            tokio::spawn(suspend_idle(session, sessions.clone(), after));
+        }
+        next_try.retain(|id, _| due.contains(id));
+    }
+}
+
+/// Whether the session is idle and has been disconnected for `after`.
+async fn is_detached_for(session: &KernelSession, after: Duration) -> bool {
+    let state = session.state.read().await;
+    let restoring = state
+        .restore
+        .as_ref()
+        .is_some_and(|r| r.state == models::RestoreProgressState::Preparing);
+    state.status == models::Status::Idle
+        && !restoring
+        && !state.connected
+        && state.connection_changed.elapsed() >= after
+}
+
+/// Suspend an idle session. If it can't be suspended, leave it running or stop
+/// it, as the `idle_suspend_blocked` setting says.
+async fn suspend_idle(session: KernelSession, sessions: Sessions, after: Duration) {
+    let id = session.connection.session_id.clone();
+    let stop_blocked = settings().idle_suspend_blocked == BlockedAction::Stop;
+    log::info!(
+        "[session {}] Idle and disconnected for {:?}; suspending",
+        id,
+        after
+    );
+    let mut req = models::SuspendSession::new(SuspendReason::Idle);
+    if stop_blocked {
+        req.unserializable = Some(UnserializableAction::Skip);
+        req.allow_child_processes = Some(true);
+    }
+    let outcome = suspend_and_wait(&Operation::new(sessions, true, false), &session, &req).await;
+    if outcome.status == Outcome::Suspended {
+        return;
+    }
+    log::warn!(
+        "[session {}] Idle session not suspended ({:?}): {:?} {:?}",
+        id,
+        outcome.status,
+        outcome.error,
+        outcome.blockers
+    );
+    // A client may have attached, or run code, meanwhile
+    let busy = outcome.blockers.iter().flatten().any(|b| b.kind == "busy");
+    if stop_blocked && !busy && is_detached_for(&session, after).await {
+        log::warn!("[session {}] Stopping; its data is lost", id);
+        stop(&session).await;
+    }
+}
+
+/// Whether any session's kernel is running.
+pub async fn any_running(sessions: &[KernelSession]) -> bool {
+    for session in sessions {
+        if is_running(session.state.read().await.status) {
+            return true;
+        }
+    }
+    false
 }
 
 fn is_running(status: models::Status) -> bool {
