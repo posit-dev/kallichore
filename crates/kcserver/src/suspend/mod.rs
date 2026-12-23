@@ -15,7 +15,7 @@ pub mod session;
 pub mod store;
 
 use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use kallichore_api::models;
 
@@ -23,9 +23,18 @@ use store::SuspendStore;
 
 static STORE: RwLock<Option<Arc<SuspendStore>>> = RwLock::new(None);
 
+/// Why the store at `--suspend-dir` could not be opened, if it couldn't.
+static OPEN_ERROR: OnceLock<String> = OnceLock::new();
+
 /// Enable suspend with the store at `--suspend-dir`. Without it the feature is off.
 pub fn init(store: SuspendStore) {
     *STORE.write().unwrap() = Some(Arc::new(store));
+}
+
+/// Leave suspend off because the store at `--suspend-dir` cannot be used;
+/// `reason` is reported to clients that ask for it.
+pub fn init_failed(reason: String) {
+    let _ = OPEN_ERROR.set(reason);
 }
 
 pub fn store() -> Option<Arc<SuspendStore>> {
@@ -68,7 +77,10 @@ pub enum SuspendError {
 impl std::fmt::Display for SuspendError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            SuspendError::Disabled => write!(f, "suspend is not enabled (no --suspend-dir)"),
+            SuspendError::Disabled => match OPEN_ERROR.get() {
+                Some(reason) => write!(f, "suspend is not enabled: {}", reason),
+                None => write!(f, "suspend is not enabled (no --suspend-dir)"),
+            },
             SuspendError::InvalidState(m) | SuspendError::Failed(m) => write!(f, "{}", m),
         }
     }
@@ -84,7 +96,10 @@ impl SuspendError {
         models::Error {
             code: code.to_string(),
             message: self.to_string(),
-            details: None,
+            details: match self {
+                SuspendError::Disabled => OPEN_ERROR.get().cloned(),
+                _ => None,
+            },
         }
     }
 }

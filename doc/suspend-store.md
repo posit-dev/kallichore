@@ -22,7 +22,7 @@ A client can move a running server to another store by setting `suspend_dir` in 
 | Positron Desktop, Remote SSH | `<supervisor extension global storage>/suspended-sessions`, or the `kernelSupervisor.suspend.location` setting. Under Remote SSH this is on the remote host. |
 | Workbench | `$POSITRON_SUSPEND_DIR`, default `<positron user-data-dir>/suspended-sessions`, on the user's shared home. |
 
-Kallichore creates the directory if missing, mode `0700`. If it exists and is not owned by the current user, or is group- or world-accessible, Kallichore refuses to use it and logs why.
+Kallichore creates the directory if missing, mode `0700`. If it exists and is not owned by the current user, or is group- or world-accessible, Kallichore refuses to use it and logs why. Suspend is then off, and `suspend_disabled` errors give the reason in `details`.
 
 ## 3. Layout
 

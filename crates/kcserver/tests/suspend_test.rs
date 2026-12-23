@@ -26,7 +26,7 @@ use kallichore_api::models::{
 };
 use kallichore_api::{
     ApiNoContext, ExecuteCodeResponse, GetServerConfigurationResponse, GetSessionResponse,
-    ListSessionsResponse, ReassignSessionResponse, RestoreSessionResponse, ResumeSessionResponse,
+    GetSuspendStoreResponse, ListSessionsResponse, ReassignSessionResponse, RestoreSessionResponse, ResumeSessionResponse,
     SetServerConfigurationResponse, ShutdownServerResponse, StartSessionResponse,
     SuspendAllResponse, SuspendSessionResponse, UpdateClientMetadataResponse,
 };
@@ -562,6 +562,29 @@ async fn test_suspend_disabled_without_store() {
     };
     match client.shutdown_server(Some(req)).await.unwrap() {
         ShutdownServerResponse::ShutdownFailed(e) => assert_eq!(e.code, "suspend_disabled"),
+        other => panic!("{:?}", other),
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_suspend_disabled_gives_reason_store_is_unusable() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_tmp, store) = store_dir();
+    std::fs::create_dir(&store).unwrap();
+    std::fs::set_permissions(&store, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let server = server(&store, &[]).await;
+    let client = server.create_client().await;
+    match client.get_suspend_store().await.unwrap() {
+        GetSuspendStoreResponse::SuspendIsNotEnabled(e) => {
+            assert_eq!(e.code, "suspend_disabled");
+            let details = e.details.unwrap();
+            assert!(
+                details.contains("accessible to other users (mode 755)"),
+                "{}",
+                details
+            );
+        }
         other => panic!("{:?}", other),
     }
 }

@@ -549,7 +549,11 @@ async fn main() {
                 );
                 suspend::init(store);
             }
-            Err(e) => log::error!("Suspend disabled: cannot use {}: {}", dir.display(), e),
+            Err(e) => {
+                let reason = format!("cannot use {}: {}", dir.display(), e);
+                log::error!("Suspend disabled: {}", reason);
+                suspend::init_failed(reason);
+            }
         }
     }
     if args.shutdown_action == kallichore_api::models::ShutdownAction::Suspend {
