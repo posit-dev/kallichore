@@ -280,9 +280,6 @@ impl KernelState {
             models::Status::Busy => reason.clone(),
             _ => None,
         };
-        if status != models::Status::Busy {
-            self.awaiting_input = false;
-        }
 
         // If the status didn't change, don't perform any side effects or notify the client.
         if self.status == status {
@@ -322,6 +319,7 @@ impl KernelState {
             self.execution_queue.clear();
             // ... clear the process ID (no longer running)
             self.process_id = None;
+            self.awaiting_input = false;
             // ... and drop RPC listeners, which ends their collectors
             self.rpc_listeners.clear();
             self.control_requests.clear();

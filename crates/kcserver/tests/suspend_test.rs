@@ -900,6 +900,71 @@ async fn test_restart_cancels_waiting_shutdown() {
     assert_eq!(execute(&client, &id, "print(1)").await.trim(), "1");
 }
 
+#[tokio::test]
+async fn test_adopt_cancels_waiting_shutdown() {
+    let Some(python) = python().await else { return };
+    let (_tmp, store) = store_dir();
+    let (_tmp2, store2) = store_dir();
+    let owner = server(&store2, &[]).await;
+    let owner_client = owner.create_client().await;
+    let kernel = start_test_kernel(&owner_client, &python, &[]).await;
+    let info = match owner_client.connection_info(kernel).await.unwrap() {
+        kallichore_api::ConnectionInfoResponse::ConnectionInfo(info) => info,
+        other => panic!("connection info: {:?}", other),
+    };
+
+    let (mut server, client, _, busy) = waiting_shutdown(&python, &store).await;
+    let id = format!("adopted-{}", Uuid::new_v4());
+    create_session_with_client(&client, test_kernel_session(&id, &python, &[])).await;
+    match client.adopt_session(id, info).await.unwrap() {
+        kallichore_api::AdoptSessionResponse::Adopted(_) => {}
+        other => panic!("adopt: {:?}", other),
+    }
+    assert_shutdown_cancelled(&mut server, &client, &busy).await;
+}
+
+#[tokio::test]
+async fn test_attach_before_start_cancels_waiting_shutdown() {
+    let Some(python) = python().await else { return };
+    let (_tmp, store) = store_dir();
+    let (mut server, client, _, busy) = waiting_shutdown(&python, &store).await;
+    let id = format!("new-{}", Uuid::new_v4());
+    create_session_with_client(&client, test_kernel_session(&id, &python, &[])).await;
+    let _ws = attach(&server, &id).await;
+    assert_shutdown_cancelled(&mut server, &client, &busy).await;
+}
+
+/// A restart does not cancel a shutdown requested after it.
+#[tokio::test]
+async fn test_earlier_restart_does_not_cancel_shutdown() {
+    let Some(python) = python().await else { return };
+    let (_tmp, store) = store_dir();
+    let (mut server, client, id, pid) = shutdown_fixture(&python, &store, &[]).await;
+    // Or the server would exit for lack of clients
+    set_grace(&client, 0).await;
+    execute(
+        &client,
+        &id,
+        "import atexit, time; _ = atexit.register(time.sleep, 3)",
+    )
+    .await;
+    let busy = start_test_kernel(&client, &python, &[]).await;
+    execute_in_background(&server, &client, &busy, "import time; time.sleep(10)").await;
+    let (other, session_id) = (server.create_client().await, id.clone());
+    tokio::spawn(async move {
+        let _ = other.restart_session(session_id, None).await;
+    });
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(session(&client, &id).await.process_id, Some(pid));
+    shut_down(&client).await;
+    wait_for(&client, &id, "restarted", |s| {
+        s.process_id.is_some_and(|p| p != pid)
+    })
+    .await;
+    wait_exit(&mut server).await;
+    assert_eq!(record(&store, &busy)["state"], "suspended");
+}
+
 /// Code that starts during a suspend check, leaving it unanswered, is waited for.
 #[tokio::test]
 async fn test_shutdown_waits_for_code_started_during_check() {
@@ -996,6 +1061,84 @@ async fn shutdown_joining_suspend_all(reason: SuspendReason) {
     assert_eq!(record(&store, &busy)["state"], "suspended");
 }
 
+/// A shutdown requested after a client cancelled another, whose operation is
+/// still saving a session, exits once that ends unless a client cancels it too.
+#[tokio::test]
+async fn test_shutdown_after_cancelled_shutdown() {
+    shutdown_after_cancelled_shutdown(false).await;
+}
+
+#[tokio::test]
+async fn test_shutdown_after_cancelled_shutdown_is_cancelled() {
+    shutdown_after_cancelled_shutdown(true).await;
+}
+
+async fn shutdown_after_cancelled_shutdown(cancel_again: bool) {
+    let Some(python) = python().await else { return };
+    let (_tmp, store) = store_dir();
+    let (mut server, client, slow, _) =
+        shutdown_fixture(&python, &store, &[("SUSPEND_TEST_SAVE_DELAY", "3")]).await;
+    let first = start_test_kernel(&client, &python, &[]).await;
+    let second = start_test_kernel(&client, &python, &[]).await;
+    let (other, id) = (server.create_client().await, slow.clone());
+    tokio::spawn(async move {
+        let mut req = SuspendAll::new(SuspendAllMode::BestEffort, SuspendReason::User);
+        req.session_ids = Some(vec![id]);
+        let _ = other.suspend_all(req).await;
+    });
+    wait_for(&client, &slow, "suspending", |s| {
+        s.status == Status::Suspending
+    })
+    .await;
+    shut_down(&client).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let _ws = attach(&server, &first).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    shut_down(&client).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(session(&client, &slow).await.status, Status::Suspending);
+    if cancel_again {
+        let _ws = attach(&server, &second).await;
+        wait_for(&client, &slow, "suspended", |s| {
+            s.status == Status::Suspended
+        })
+        .await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(server.is_running());
+        assert_eq!(session(&client, &second).await.status, Status::Idle);
+    } else {
+        wait_exit(&mut server).await;
+        assert_eq!(record(&store, &second)["state"], "suspended");
+    }
+}
+
+/// Once an exit may have stopped child processes, a shutdown that joins it does
+/// not let clients cancel it.
+#[tokio::test]
+async fn test_shutdown_joining_committed_exit() {
+    let Some(python) = python().await else { return };
+    let (_tmp, store) = store_dir();
+    let (mut server, client, slow, _) =
+        shutdown_fixture(&python, &store, &[("SUSPEND_TEST_SAVE_DELAY", "2")]).await;
+    // Its child process puts off the suspend until the exit is committed to
+    execute(&client, &slow, SPAWN).await;
+    let other = server.create_client().await;
+    tokio::spawn(async move {
+        let mut req = SuspendAll::new(SuspendAllMode::BestEffort, SuspendReason::Host);
+        req.shutdown = Some(true);
+        let _ = other.suspend_all(req).await;
+    });
+    wait_for(&client, &slow, "suspending", |s| {
+        s.status == Status::Suspending
+    })
+    .await;
+    shut_down(&client).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let _ws = attach(&server, &slow).await;
+    wait_exit(&mut server).await;
+    assert_eq!(record(&store, &slow)["state"], "suspended");
+}
+
 /// A shutdown that stops sessions ends the wait of one that suspends them.
 #[tokio::test]
 async fn test_shutdown_without_suspend_ends_wait() {
@@ -1021,38 +1164,84 @@ async fn test_shutdown_does_not_wait_for_input() {
     let Some(python) = python().await else { return };
     let (_tmp, store) = store_dir();
     let (mut server, client, id, pid) = shutdown_fixture(&python, &store, &[]).await;
-    let url = format!("ws://127.0.0.1:{}/sessions/{}/channels", server.port(), id);
-    let mut ws = CommunicationChannel::create_websocket(&url).await.unwrap();
-    let mut msg = execute_msg("x = input('name?')");
-    if let WebsocketMessage::Jupyter(msg) = &mut msg {
-        msg.content["allow_stdin"] = json!(true);
-    }
-    ws.send_message(&msg).await.unwrap();
-    assert!(ws_until(&mut ws, "input_request").await);
+    let _ws = prompt(&server, &id, "x = input('name?')").await;
     shut_down(&client).await;
     wait_exit(&mut server).await;
     assert!(!alive(pid));
 }
 
-/// Code that goes on after its prompt is interrupted is waited for.
+/// A kernel that stops responding for a while is still waiting for input.
+#[cfg(unix)]
 #[tokio::test]
-async fn test_shutdown_waits_after_interrupted_input() {
+async fn test_shutdown_does_not_wait_for_input_after_offline() {
     let Some(python) = python().await else { return };
     let (_tmp, store) = store_dir();
-    let (mut server, client, id, _) = shutdown_fixture(&python, &store, &[]).await;
+    let (mut server, client, id, pid) = shutdown_fixture(&python, &store, &[]).await;
+    let _ws = prompt(&server, &id, "x = input('name?')").await;
+    for (signal, status) in [
+        (libc::SIGSTOP, Status::Offline),
+        (libc::SIGCONT, Status::Idle),
+    ] {
+        // SAFETY: plain kill(2) on a pid we own.
+        #[allow(unsafe_code)]
+        unsafe {
+            libc::kill(pid, signal);
+        }
+        wait_for(&client, &id, "changed status", |s| s.status == status).await;
+    }
+    shut_down(&client).await;
+    wait_exit(&mut server).await;
+    assert!(!alive(pid));
+}
+
+async fn attach(server: &TestServer, id: &str) -> CommunicationChannel {
     let url = format!("ws://127.0.0.1:{}/sessions/{}/channels", server.port(), id);
-    let mut ws = CommunicationChannel::create_websocket(&url).await.unwrap();
-    let mut msg = execute_msg(
-        "import time\ntry:\n    input('name?')\nexcept KeyboardInterrupt:\n    time.sleep(4)\n    a = 41",
-    );
+    CommunicationChannel::create_websocket(&url).await.unwrap()
+}
+
+/// Attach to a session and run `code`, which asks for input.
+async fn prompt(server: &TestServer, id: &str, code: &str) -> CommunicationChannel {
+    let mut ws = attach(server, id).await;
+    let mut msg = execute_msg(code);
     if let WebsocketMessage::Jupyter(msg) = &mut msg {
         msg.content["allow_stdin"] = json!(true);
     }
     ws.send_message(&msg).await.unwrap();
     assert!(ws_until(&mut ws, "input_request").await);
-    match client.interrupt_session(id.clone()).await.unwrap() {
-        kallichore_api::InterruptSessionResponse::Interrupted(_) => {}
-        other => panic!("interrupt: {:?}", other),
+    ws
+}
+
+/// Code that goes on after its prompt is interrupted is waited for.
+#[tokio::test]
+async fn test_shutdown_waits_after_interrupted_input() {
+    shutdown_after_interrupted_input(false).await;
+}
+
+#[tokio::test]
+async fn test_shutdown_waits_after_input_interrupted_by_message() {
+    shutdown_after_interrupted_input(true).await;
+}
+
+async fn shutdown_after_interrupted_input(by_message: bool) {
+    let Some(python) = python().await else { return };
+    let (_tmp, store) = store_dir();
+    let (mut server, client, id, _) = shutdown_fixture(&python, &store, &[]).await;
+    let code = "import time\ntry:\n    input('name?')\nexcept KeyboardInterrupt:\n    time.sleep(4)\n    a = 41";
+    let mut ws = prompt(&server, &id, code).await;
+    if by_message {
+        let mut msg = execute_msg("");
+        if let WebsocketMessage::Jupyter(msg) = &mut msg {
+            msg.header.msg_type = "interrupt_request".to_string();
+            msg.channel = JupyterChannel::Control;
+            msg.content = json!({});
+        }
+        ws.send_message(&msg).await.unwrap();
+        assert!(ws_until(&mut ws, "interrupt_reply").await);
+    } else {
+        match client.interrupt_session(id.clone()).await.unwrap() {
+            kallichore_api::InterruptSessionResponse::Interrupted(_) => {}
+            other => panic!("interrupt: {:?}", other),
+        }
     }
     shut_down(&client).await;
 

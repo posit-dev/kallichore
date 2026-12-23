@@ -522,6 +522,7 @@ impl ZmqWsProxy {
                 );
                 let mut state = self.state.write().await;
                 state.execution_queue.clear();
+                state.awaiting_input = false;
             }
             JupyterMsg::ShutdownRequest => {
                 // Clear the execution queue and shut down the kernel
@@ -665,6 +666,7 @@ impl ZmqWsProxy {
                             state.set_status(models::Status::Busy, reason).await;
                         }
                         ExecutionState::Idle => {
+                            state.awaiting_input = false;
                             state.set_status(models::Status::Idle, reason).await;
                         }
                     };

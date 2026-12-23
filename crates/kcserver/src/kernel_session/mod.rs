@@ -187,7 +187,6 @@ impl KernelSession {
                 .await;
             state.working_directory.clone()
         };
-        crate::suspend::policy::on_start(&self.state).await;
 
         // Check if we expect JEP 66 handshaking based on protocol version
         let jep66_enabled =
