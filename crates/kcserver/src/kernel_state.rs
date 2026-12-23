@@ -125,6 +125,9 @@ pub struct KernelState {
     /// The message type of the request that last made the kernel busy.
     pub busy_reason: Option<String>,
 
+    /// Whether the kernel is waiting for a client to answer an input request.
+    pub awaiting_input: bool,
+
     /// The client's metadata for the session, which the client can replace.
     pub client_metadata: Option<serde_json::Value>,
 }
@@ -167,6 +170,7 @@ impl KernelState {
             suspend_exit_expected: false,
             suspend_failure: None,
             busy_reason: None,
+            awaiting_input: false,
             client_metadata: session.client_metadata.clone(),
         }
     }
@@ -276,6 +280,9 @@ impl KernelState {
             models::Status::Busy => reason.clone(),
             _ => None,
         };
+        if status != models::Status::Busy {
+            self.awaiting_input = false;
+        }
 
         // If the status didn't change, don't perform any side effects or notify the client.
         if self.status == status {

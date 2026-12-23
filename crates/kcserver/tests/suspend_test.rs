@@ -184,7 +184,11 @@ async fn suspend(client: &Client, id: &str) -> ActiveSession {
 
 async fn resume(client: &Client, id: &str, req: Option<ResumeSession>) -> models::ResumeResult {
     for tries in 1.. {
-        match client.resume_session(id.to_string(), req.clone()).await.unwrap() {
+        match client
+            .resume_session(id.to_string(), req.clone())
+            .await
+            .unwrap()
+        {
             ResumeSessionResponse::Resumed(r) => return r,
             ResumeSessionResponse::ResumeFailed(e) if port_taken(&e) && tries < START_TRIES => {}
             other => panic!("resume: {:?}", other),
@@ -849,6 +853,148 @@ async fn test_attach_cancels_shutdown_waiting_for_busy_session() {
     assert_eq!(execute(&client, &id, "print(a + b)").await.trim(), "43");
 }
 
+/// Resuming a session cancels a shutdown that waits for another one.
+#[tokio::test]
+async fn test_resume_cancels_waiting_shutdown() {
+    let Some(python) = python().await else { return };
+    let (_tmp, store) = store_dir();
+    let (mut server, client, id, _) = shutdown_fixture(&python, &store, &[]).await;
+    let busy = start_test_kernel(&client, &python, &[]).await;
+    execute_in_background(&server, &client, &busy, "import time; time.sleep(5)").await;
+    shut_down(&client).await;
+    wait_for(&client, &id, "suspended", |s| s.status == Status::Suspended).await;
+
+    resume(&client, &id, None).await;
+    wait_for(&client, &busy, "idle", |s| s.status == Status::Idle).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(server.is_running());
+    assert_eq!(execute(&client, &id, "print(a + b)").await.trim(), "3");
+}
+
+/// Code that starts while a shutdown waits for another session is waited for
+/// too, in a session set aside for its child processes.
+#[tokio::test]
+async fn test_shutdown_waits_for_code_started_meanwhile() {
+    let Some(python) = python().await else { return };
+    let (_tmp, store) = store_dir();
+    let (mut server, client, id, _) = shutdown_fixture(&python, &store, &[]).await;
+    execute(&client, &id, SPAWN).await;
+    let busy = start_test_kernel(&client, &python, &[]).await;
+    execute_in_background(&server, &client, &busy, "import time; time.sleep(4)").await;
+    shut_down(&client).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let code = "import time; time.sleep(6); a = 41";
+    execute_in_background(&server, &client, &id, code).await;
+
+    wait_exit(&mut server).await;
+    let server = self::server(&store, &[]).await;
+    let client = server.create_client().await;
+    resume(&client, &id, None).await;
+    assert_eq!(execute(&client, &id, "print(a + b)").await.trim(), "43");
+}
+
+/// A shutdown waits for a session that a client starts suspending meanwhile.
+#[tokio::test]
+async fn test_shutdown_waits_for_suspend_by_client() {
+    let Some(python) = python().await else { return };
+    let (_tmp, store) = store_dir();
+    let (mut server, client, id, _) =
+        shutdown_fixture(&python, &store, &[("SUSPEND_TEST_SAVE_DELAY", "2")]).await;
+    let mut req = suspend_req();
+    req.reason = SuspendReason::User;
+    match client.suspend_session(id.clone(), req).await.unwrap() {
+        SuspendSessionResponse::SuspendStarted(_) => {}
+        other => panic!("{:?}", other),
+    }
+    shut_down(&client).await;
+    wait_exit(&mut server).await;
+    let r = record(&store, &id);
+    assert_eq!(
+        (r["state"].as_str(), r["reason"].as_str()),
+        (Some("suspended"), Some("user"))
+    );
+}
+
+/// A shutdown that joins a suspend-all waits for the busy sessions it skipped.
+#[tokio::test]
+async fn test_shutdown_joining_suspend_all_waits_for_busy_sessions() {
+    let Some(python) = python().await else { return };
+    let (_tmp, store) = store_dir();
+    let (mut server, client, slow, _) =
+        shutdown_fixture(&python, &store, &[("SUSPEND_TEST_SAVE_DELAY", "1")]).await;
+    let busy = start_test_kernel(&client, &python, &[]).await;
+    execute_in_background(&server, &client, &busy, "import time; time.sleep(6)").await;
+    let other = server.create_client().await;
+    tokio::spawn(async move {
+        let req = SuspendAll::new(SuspendAllMode::BestEffort, SuspendReason::Host);
+        let _ = other.suspend_all(req).await;
+    });
+    wait_for(&client, &slow, "suspending", |s| {
+        s.status == Status::Suspending
+    })
+    .await;
+    shut_down(&client).await;
+    wait_exit(&mut server).await;
+    assert_eq!(record(&store, &slow)["state"], "suspended");
+    assert_eq!(record(&store, &busy)["state"], "suspended");
+}
+
+/// A shutdown that stops sessions ends the wait of one that suspends them.
+#[tokio::test]
+async fn test_shutdown_without_suspend_ends_wait() {
+    let Some(python) = python().await else { return };
+    let (_tmp, store) = store_dir();
+    let (mut server, client, id, pid) = shutdown_fixture(&python, &store, &[]).await;
+    execute_in_background(&server, &client, &id, "import time; time.sleep(120)").await;
+    shut_down(&client).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(server.is_running());
+
+    let req = models::ShutdownServer {
+        suspend: Some(false),
+    };
+    let _ = client.shutdown_server(Some(req)).await.unwrap();
+    wait_exit(&mut server).await;
+    assert!(!alive(pid));
+}
+
+/// Nobody may be there to answer, so a shutdown doesn't wait for input.
+#[tokio::test]
+async fn test_shutdown_does_not_wait_for_input() {
+    let Some(python) = python().await else { return };
+    let (_tmp, store) = store_dir();
+    let (mut server, client, id, pid) = shutdown_fixture(&python, &store, &[]).await;
+    let url = format!("ws://127.0.0.1:{}/sessions/{}/channels", server.port(), id);
+    let mut ws = CommunicationChannel::create_websocket(&url).await.unwrap();
+    let mut msg = execute_msg("x = input('name?')");
+    if let WebsocketMessage::Jupyter(msg) = &mut msg {
+        msg.content["allow_stdin"] = json!(true);
+    }
+    ws.send_message(&msg).await.unwrap();
+    assert!(ws_until(&mut ws, "input_request").await);
+    shut_down(&client).await;
+    wait_exit(&mut server).await;
+    assert!(!alive(pid));
+}
+
+/// A kernel that stopped responding is not waited for.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_shutdown_does_not_wait_for_offline_kernel() {
+    let Some(python) = python().await else { return };
+    let (_tmp, store) = store_dir();
+    let (mut server, client, id, pid) = shutdown_fixture(&python, &store, &[]).await;
+    // SAFETY: plain kill(2) on a pid we own.
+    #[allow(unsafe_code)]
+    unsafe {
+        libc::kill(pid, libc::SIGSTOP);
+    }
+    wait_for(&client, &id, "offline", |s| s.status == Status::Offline).await;
+    shut_down(&client).await;
+    wait_exit(&mut server).await;
+    assert!(!alive(pid));
+}
+
 #[tokio::test]
 async fn test_shutdown_ends_when_busy_kernel_dies() {
     let Some(python) = python().await else { return };
@@ -1291,10 +1437,16 @@ async fn test_update_client_metadata() {
         UpdateClientMetadataResponse::Updated(s) => assert_eq!(s.status, Status::Suspended),
         other => panic!("suspended: {:?}", other),
     }
-    assert_eq!(record(&store, &id)["client_metadata"]["notebook"], "moved.ipynb");
+    assert_eq!(
+        record(&store, &id)["client_metadata"]["notebook"],
+        "moved.ipynb"
+    );
     let ListSessionsResponse::ListOfActiveSessions(listed) = client.list_sessions().await.unwrap();
     let s = listed.sessions.iter().find(|s| s.session_id == id).unwrap();
-    assert_eq!(s.client_metadata.as_ref().unwrap()["notebook"], "moved.ipynb");
+    assert_eq!(
+        s.client_metadata.as_ref().unwrap()["notebook"],
+        "moved.ipynb"
+    );
 
     // A record another live server holds is left alone
     let lock_path = session_dir(&store, &id).join("lock");
@@ -1307,7 +1459,10 @@ async fn test_update_client_metadata() {
         UpdateClientMetadataResponse::InvalidRequest(e) => assert_eq!(e.code, "invalid_state"),
         other => panic!("held elsewhere: {:?}", other),
     }
-    assert_eq!(record(&store, &id)["client_metadata"]["notebook"], "moved.ipynb");
+    assert_eq!(
+        record(&store, &id)["client_metadata"]["notebook"],
+        "moved.ipynb"
+    );
     std::fs::remove_file(&lock_path).unwrap();
 
     // The resumed session keeps it

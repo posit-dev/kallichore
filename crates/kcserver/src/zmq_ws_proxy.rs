@@ -572,6 +572,7 @@ impl ZmqWsProxy {
                 log::trace!("Sent message to control socket");
             }
             JupyterChannel::Stdin => {
+                self.state.write().await.awaiting_input = false;
                 log::trace!("Sending message to stdin socket");
                 self.stdin_socket
                     .as_mut()
@@ -698,6 +699,10 @@ impl ZmqWsProxy {
             _ => {
                 // Do nothing for other message types (let the message pass through)
             }
+        }
+
+        if message.header.msg_type == "input_request" {
+            self.state.write().await.awaiting_input = true;
         }
 
         // (2.5) Record the message in the execution history, and if there's an

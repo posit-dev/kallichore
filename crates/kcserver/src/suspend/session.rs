@@ -208,6 +208,18 @@ impl KernelSession {
         Ok(check)
     }
 
+    /// Whether the session is running code (or being suspended) and can be
+    /// suspended when that ends, which takes no client and a kernel that
+    /// responds.
+    pub(super) async fn will_be_idle(&self) -> bool {
+        let state = self.state.read().await;
+        running_code(&state)
+            && supports_suspend(&state)
+            && store().is_some_and(|s| s.session_dir(&self.connection.session_id).is_ok())
+            && state.status != models::Status::Offline
+            && !state.awaiting_input
+    }
+
     /// Start suspending the session. Returns the check; when it has blockers
     /// nothing was started. The outcome arrives as a status change to
     /// `suspended`, or a `SuspendFailed` message.
