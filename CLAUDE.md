@@ -335,6 +335,8 @@ server sharing the directory. Without it every suspend endpoint returns `suspend
 - `--shutdown-action suspend` (or `shutdown_action` in the server configuration) makes every
   shutdown (idle timer, `POST /shutdown`, SIGINT/SIGTERM, and the no-client grace) suspend what it
   can before exiting. Child processes do not block a best-effort suspend that ends in an exit, since
-  the exit stops them anyway; those sessions wait until the exit can no longer be cancelled. A client attaching to a session being suspended automatically cancels the
+  the exit stops them anyway; those sessions wait until the exit can no longer be cancelled. Until then the shutdown also waits for
+  busy sessions, except ones that are offline or waiting for input, and a client attaching to a session
+  that is running or yet to start, or starting, adopting, resuming or restarting one, cancels it. A client attaching to a session being suspended automatically cancels the
   operation and the exit, except after a signal.
 - Tests: `tests/suspend_test.rs`, against `tests/suspend_test_kernel.py`.

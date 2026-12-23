@@ -9436,7 +9436,7 @@ impl std::convert::TryFrom<hyper::header::HeaderValue>
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize, validator::Validate)]
 #[cfg_attr(feature = "conversion", derive(frunk::LabelledGeneric))]
 pub struct ShutdownServer {
-    /// Suspend running sessions before exiting (best effort, reason `shutdown`); false stops them. The server's shutdown_action if omitted
+    /// Suspend running sessions before exiting (best effort, reason `shutdown`), once busy ones are idle; false stops them. The server's shutdown_action if omitted
     #[serde(rename = "suspend")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub suspend: Option<bool>,

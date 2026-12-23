@@ -439,11 +439,16 @@ impl KernelSession {
 
     /// Interrupt the kernel.
     pub async fn interrupt(&self) -> Result<(), anyhow::Error> {
-        // An interrupt pauses background loading (protocol spec 4.3)
-        if let Some(restore) = self.state.write().await.restore.as_mut() {
-            if restore.state == models::RestoreProgressState::Loading {
-                restore.state = models::RestoreProgressState::Paused;
-                restore.pause_reason = Some(models::RestoreProgressPauseReason::Interrupted);
+        {
+            let mut state = self.state.write().await;
+            // An interrupt ends an input prompt
+            state.awaiting_input = false;
+            // ... and pauses background loading (protocol spec 4.3)
+            if let Some(restore) = state.restore.as_mut() {
+                if restore.state == models::RestoreProgressState::Loading {
+                    restore.state = models::RestoreProgressState::Paused;
+                    restore.pause_reason = Some(models::RestoreProgressPauseReason::Interrupted);
+                }
             }
         }
         let lifecycle = self.lifecycle_manager();

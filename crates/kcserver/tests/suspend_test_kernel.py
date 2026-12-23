@@ -17,6 +17,7 @@ Environment variables make it misbehave on purpose:
 
 - SUSPEND_TEST_SAVE_DELAY: seconds to wait after saving each object.
 - SUSPEND_TEST_HANG: "1" to accept `start` but never begin saving.
+- SUSPEND_TEST_IGNORE_CHECK_ONCE: "1" to leave the first `check` unanswered.
 - SUSPEND_TEST_FAIL_ONCE: "1" to fail the first save.
 - SUSPEND_TEST_EXIT_DELAY: seconds to wait before exiting after a suspend.
 - SUSPEND_TEST_DIE_ON_SAVE: "1" to exit after saving the first object.
@@ -26,6 +27,7 @@ Environment variables make it misbehave on purpose:
 - SUSPEND_TEST_DIE_ON_LOAD: the name of an object whose load exits the kernel.
 """
 
+import _thread
 import asyncio
 import json
 import os
@@ -101,6 +103,13 @@ class SuspendTestKernel(IPythonKernel):
                 names.append(name)
         return names
 
+    def _send_interrupt_children(self):
+        # ipykernel ignores interrupt messages on Windows
+        if os.name == "nt":
+            _thread.interrupt_main()
+        else:
+            super()._send_interrupt_children()
+
     # --- Suspend ---
 
     async def suspend_request(self, stream, ident, parent):
@@ -109,6 +118,14 @@ class SuspendTestKernel(IPythonKernel):
         if action == "cancel":
             self.cancel = True
             self.reply(stream, ident, parent, "suspend_reply", {"status": "ok"})
+            return
+
+        if (
+            action == "check"
+            and ENV("SUSPEND_TEST_IGNORE_CHECK_ONCE") == "1"
+            and not getattr(self, "ignored_check", False)
+        ):
+            self.ignored_check = True
             return
 
         variables = self.user_variables()

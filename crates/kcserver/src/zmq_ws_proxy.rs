@@ -522,6 +522,7 @@ impl ZmqWsProxy {
                 );
                 let mut state = self.state.write().await;
                 state.execution_queue.clear();
+                state.awaiting_input = false;
             }
             JupyterMsg::ShutdownRequest => {
                 // Clear the execution queue and shut down the kernel
@@ -572,6 +573,7 @@ impl ZmqWsProxy {
                 log::trace!("Sent message to control socket");
             }
             JupyterChannel::Stdin => {
+                self.state.write().await.awaiting_input = false;
                 log::trace!("Sending message to stdin socket");
                 self.stdin_socket
                     .as_mut()
@@ -664,6 +666,7 @@ impl ZmqWsProxy {
                             state.set_status(models::Status::Busy, reason).await;
                         }
                         ExecutionState::Idle => {
+                            state.awaiting_input = false;
                             state.set_status(models::Status::Idle, reason).await;
                         }
                     };
@@ -698,6 +701,10 @@ impl ZmqWsProxy {
             _ => {
                 // Do nothing for other message types (let the message pass through)
             }
+        }
+
+        if message.header.msg_type == "input_request" {
+            self.state.write().await.awaiting_input = true;
         }
 
         // (2.5) Record the message in the execution history, and if there's an

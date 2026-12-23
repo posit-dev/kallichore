@@ -2649,7 +2649,8 @@ components:
       properties:
         suspend:
           description: "Suspend running sessions before exiting (best effort, reason\
-            \ `shutdown`); false stops them. The server's shutdown_action if omitted"
+            \ `shutdown`), once busy ones are idle; false stops them. The server's\
+            \ shutdown_action if omitted"
           type: boolean
       type: object
     reassignSession:

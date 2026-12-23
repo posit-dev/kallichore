@@ -1641,6 +1641,8 @@ where
         // Create the connection file from the connection info
         let connection_file = ConnectionFile::from_info(connection_info.clone());
 
+        suspend::policy::on_start(&kernel_session.state).await;
+
         // Attempt to connect to the new session
         let result = kernel_session.connect(connection_file).await;
         match result {
@@ -1932,6 +1934,8 @@ where
             )));
         }
 
+        suspend::policy::on_start(&kernel_session.state).await;
+
         // Attempt to start the kernel; blocks until the kernel sockets are
         // connected or a failure occurs
         match kernel_session.start().await {
@@ -2110,6 +2114,9 @@ where
             .filter(|env| !env.is_empty())
             .cloned();
 
+        // Before the kernel exits or its snapshot is deleted
+        suspend::policy::on_start(&session.state).await;
+
         // Like a live restart, restarting a suspended or restoring session
         // discards its saved state
         let result = if status == models::Status::Suspended {
@@ -2274,6 +2281,8 @@ where
             sessions.retain(|s| s.connection.session_id != session_id);
             sessions.push(session.clone());
         }
+
+        suspend::policy::on_start(&session.state).await;
 
         // In a task of its own, so that it finishes even if the client goes
         // away and this request is dropped
