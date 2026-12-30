@@ -25,10 +25,13 @@ use tokio::sync::RwLock;
 use tokio_tungstenite::tungstenite::protocol::Role;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::WebSocketStream;
+use tokio_util::sync::CancellationToken;
 
 use crate::kernel_connection::KernelConnection;
 use crate::kernel_state::KernelState;
-use event_listener::Event;
+
+/// How long to wait for a replaced client to close its side of the connection.
+const CLOSE_TIMEOUT: tokio::time::Duration = tokio::time::Duration::from_secs(2);
 
 #[derive(Clone)]
 pub struct ClientSession {
@@ -47,9 +50,9 @@ pub struct ClientSession {
     /// The current state of the kernel
     state: Arc<RwLock<KernelState>>,
 
-    /// An event that can be triggered to disconnect the session; used when we
-    /// need to reconnect a new client to the same kernel.
-    pub disconnect: Arc<Event>,
+    /// Cancelled to disconnect the session when a new client connects to the
+    /// same kernel. It stays cancelled, so a busy handler can't miss it.
+    disconnect: CancellationToken,
 
     /// The Unix domain socket path associated with this session, if any
     pub socket_path: Option<String>,
@@ -80,7 +83,7 @@ impl ClientSession {
             ws_zmq_tx,
             client_id: session_id,
             state,
-            disconnect: Arc::new(Event::new()),
+            disconnect: CancellationToken::new(),
             socket_path,
         }
     }
@@ -163,9 +166,54 @@ impl ClientSession {
             state.set_connected(true).await;
             // Set the client socket path in the kernel state
             state.set_client_socket_path(self.socket_path.clone());
+            // Disconnect the previous client, if any
+            let previous = state.client_disconnect.clone();
+            state.client_disconnect = self.disconnect.clone();
+            previous.cancel();
         }
         crate::suspend::policy::on_attach(&self.state).await;
 
+        // Handle messages until the websocket closes or another client connects,
+        // which can interrupt a write to a client that isn't reading
+        select! {
+            biased;
+            _ = self.disconnect.cancelled() => {}
+            _ = self.serve(&mut ws_stream) => {}
+        }
+
+        // Mark the session as disconnected, unless another client is connected
+        {
+            let mut state = self.state.write().await;
+            if !self.disconnect.is_cancelled() {
+                state.set_connected(false).await;
+                // Clear the client socket path when disconnecting
+                state.set_client_socket_path(None);
+                return;
+            }
+        }
+
+        // Another client is connecting to the same kernel. We need to send a
+        // message to the client and close the websocket.
+        log::info!("[client {}] Disconnecting", self.client_id);
+        let close_msg = WebsocketMessage::Kernel(KernelMessage::ClientDisconnected(
+            "Another client is connecting to this session.".to_string(),
+        ));
+        let close_msg = serde_json::to_string(&close_msg).unwrap();
+        let _ = tokio::time::timeout(CLOSE_TIMEOUT, async {
+            let _ = ws_stream.send(Message::Text(close_msg)).await;
+            let _ = ws_stream.send(Message::Close(None)).await;
+            // Wait for the client to close its side; dropping the connection
+            // while it is still sending could lose the message above
+            while let Some(Ok(_)) = ws_stream.next().await {}
+        })
+        .await;
+    }
+
+    /// Pass messages between the client and the kernel until the websocket closes.
+    async fn serve<S>(&self, ws_stream: &mut WebSocketStream<S>)
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
         // Interval timer for client pings
         let mut tick = tokio::time::interval(tokio::time::Duration::from_secs(10));
 
@@ -174,7 +222,7 @@ impl ClientSession {
         let mut pong_inbound: u64 = 0;
 
         // Loop to handle messages from the websocket and the ZMQ channel
-        loop {
+        while !self.disconnect.is_cancelled() {
             select! {
                 from_socket = ws_stream.next() => {
                     let message = match from_socket {
@@ -241,7 +289,9 @@ impl ClientSession {
                             match ws_stream.send(Message::text(json)).await {
                                 Ok(_) => {}
                                 Err(e) => {
+                                    // Leave the remaining messages for the next client
                                     log::error!("Failed to send message to websocket: {}", e);
+                                    break;
                                 }
                             }
                         },
@@ -271,32 +321,7 @@ impl ClientSession {
                         }
                     }
                 },
-                _ = self.disconnect.listen() => {
-                    // This event is fired when we need to disconnect the
-                    // session because another client is connecting to the same
-                    // kernel. We need to send a message to the client and close
-                    // the websocket.
-                    log::info!("[client {}] Disconnecting", self.client_id);
-
-                    // Create a message to send to the client
-                    let close_msg = WebsocketMessage::Kernel(KernelMessage::ClientDisconnected("Another client is connecting to this session.".to_string()));
-                    let close_msg = serde_json::to_string(&close_msg).unwrap();
-                    ws_stream.send(Message::Text(close_msg)).await.unwrap();
-
-                    // Send a close message to the websocket
-                    ws_stream.send(Message::Close(None)).await.unwrap();
-
-                    break;
-                }
             }
-        }
-
-        // Mark the session as disconnected
-        {
-            let mut state = self.state.write().await;
-            state.set_connected(false).await;
-            // Clear the client socket path when disconnecting
-            state.set_client_socket_path(None);
         }
     }
 
@@ -765,9 +790,6 @@ impl ClientSession {
             // Clear the client socket path when disconnecting
             state.set_client_socket_path(None);
         }
-
-        // Notify that this client is disconnecting
-        self.disconnect.notify(usize::MAX);
 
         log::info!("[client {}] Named pipe connection closed", self.client_id);
     }

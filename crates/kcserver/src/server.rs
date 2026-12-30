@@ -2974,11 +2974,8 @@ impl<C> Server<C> {
                 .position(|s| s.connection.session_id == session_id);
             match index {
                 Some(pos) => {
-                    let session = client_sessions.get(pos).unwrap();
-                    // Disconnect the existing session
-                    log::debug!("Disconnecting existing client session for '{}'", session_id);
-                    session.disconnect.notify(usize::MAX);
-                    // Remove the existing session
+                    // Remove the existing session; it is disconnected once the
+                    // new client connects
                     client_sessions.remove(pos);
                 }
                 None => {
@@ -3273,7 +3270,8 @@ impl<C> Server<C> {
                 session_id
             );
 
-            // Check if the session already exists and disconnect the existing one
+            // Remove the existing session, if any; it is disconnected once the
+            // new client connects
             {
                 let mut client_sessions_guard = client_sessions.write().unwrap();
                 let index = client_sessions_guard
@@ -3281,9 +3279,6 @@ impl<C> Server<C> {
                     .position(|s| s.connection.session_id == session_id);
                 match index {
                     Some(pos) => {
-                        let session = client_sessions_guard.get(pos).unwrap();
-                        log::debug!("Disconnecting existing client session for '{}'", session_id);
-                        session.disconnect.notify(usize::MAX);
                         client_sessions_guard.remove(pos);
                     }
                     None => {

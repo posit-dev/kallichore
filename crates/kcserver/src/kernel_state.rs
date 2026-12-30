@@ -17,6 +17,7 @@ use kcshared::{
     websocket_message::WebsocketMessage,
 };
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 use crate::connection_file::ConnectionFile;
 use crate::execution_history::ExecutionHistory;
@@ -91,6 +92,9 @@ pub struct KernelState {
     /// The Unix domain socket path for the current client, if any.
     pub client_socket_path: Option<String>,
 
+    /// Cancelled to disconnect the current client when a new one connects.
+    pub client_disconnect: CancellationToken,
+
     /// The kernel information, as returned by the kernel_info_request message.
     pub kernel_info: Option<serde_json::Value>,
 
@@ -160,6 +164,7 @@ impl KernelState {
             busy_since: None,
             connection_file: None,
             client_socket_path: None,
+            client_disconnect: CancellationToken::new(),
             kernel_info: None,
             resource_usage: None,
             rpc_listeners: HashMap::new(),
