@@ -534,6 +534,32 @@ async fn test_restart_stuck_kernel() {
     }
 }
 
+/// A kernel that is slow to bind its ports is connected to as soon as it has.
+/// ZeroMQ's own next retry would come after the connection timeout.
+#[cfg(unix)]
+#[tokio::test]
+async fn test_slow_to_bind_ports() {
+    let Some(python_cmd) = get_python_executable().await else {
+        return;
+    };
+    if !is_ipykernel_available().await {
+        println!("Skipping: ipykernel not available");
+        return;
+    }
+    let server = TestServer::start().await;
+    let client = server.create_client().await;
+    let session_id = format!("slow-bind-{}", Uuid::new_v4());
+    let mut session = create_test_session(session_id.clone(), &python_cmd);
+    let delay = ["sh", "-c", "sleep 3.5; exec \"$@\"", "sh"].map(String::from);
+    session.argv.splice(0..0, delay);
+    session.connection_timeout = Some(6);
+    create_session_with_client(&client, session).await;
+    match client.start_session(session_id).await.unwrap() {
+        kallichore_api::StartSessionResponse::Started(_) => {}
+        other => panic!("{:?}", other),
+    }
+}
+
 /// Startup code may run for longer than the answer timeout (ten times the
 /// connection timeout) as long as the kernel answers heartbeats.
 #[tokio::test]

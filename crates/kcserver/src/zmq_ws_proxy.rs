@@ -15,8 +15,9 @@ use kcshared::{
     kernel_message::KernelMessage,
     websocket_message::WebsocketMessage,
 };
-use std::{pin::Pin, str::FromStr, sync::Arc};
+use std::{io::ErrorKind, pin::Pin, str::FromStr, sync::Arc, time::Duration};
 use tokio::{
+    net::TcpStream,
     select,
     sync::{futures::Notified, Notify, RwLock},
 };
@@ -50,6 +51,18 @@ pub struct ZmqWsProxy {
     pub disconnected_event: Arc<Event>,
     pub state: Arc<RwLock<KernelState>>,
     pub pending_iopub_messages: Vec<ZmqMessage>,
+}
+
+/// Wait for a kernel to bind a port.
+///
+/// A kernel that was just launched may not have bound its ports yet, and
+/// ZeroMQ waits over a second before retrying a refused connection, then longer
+/// each time. The session's connection timeout limits the wait.
+async fn wait_for_port(ip: &str, port: i32) {
+    while matches!(TcpStream::connect((ip, port as u16)).await, Err(e) if e.kind() == ErrorKind::ConnectionRefused)
+    {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 impl ZmqWsProxy {
@@ -139,6 +152,8 @@ impl ZmqWsProxy {
             self.connection_file.info.stdin_port,
         );
 
+        let info = &self.connection_file.info;
+        wait_for_port(&info.ip, info.shell_port).await;
         self.shell_socket
             .as_mut()
             .unwrap()
@@ -157,6 +172,7 @@ impl ZmqWsProxy {
             self.connection_file.info.shell_port
         );
 
+        wait_for_port(&info.ip, info.iopub_port).await;
         self.iopub_socket
             .as_mut()
             .unwrap()
@@ -177,6 +193,7 @@ impl ZmqWsProxy {
         // Subscribe to all messages
         self.iopub_socket.as_mut().unwrap().subscribe("").await?;
 
+        wait_for_port(&info.ip, info.control_port).await;
         self.control_socket
             .as_mut()
             .unwrap()
@@ -194,6 +211,7 @@ impl ZmqWsProxy {
             self.connection_file.info.control_port
         );
 
+        wait_for_port(&info.ip, info.stdin_port).await;
         self.stdin_socket
             .as_mut()
             .unwrap()
