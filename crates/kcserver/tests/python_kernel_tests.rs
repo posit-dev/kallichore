@@ -13,14 +13,17 @@
 mod common;
 
 use common::test_utils::{
-    create_execute_request, create_session_with_client, create_shutdown_request,
-    create_test_session, get_python_executable, is_ipykernel_available, stop_server,
+    create_execute_request, create_kernel_info_request, create_session_with_client,
+    create_shutdown_request, create_test_session, get_python_executable, is_ipykernel_available,
+    stop_server,
 };
 use common::transport::{
     run_communication_test, CommunicationChannel, CommunicationTestResults, TransportType,
 };
 use common::TestServer;
-use kallichore_api::models::{InterruptMode, NewSession, SessionMode, VarAction, VarActionType};
+use kallichore_api::models::{
+    ExecuteRequest, InterruptMode, NewSession, SessionMode, VarAction, VarActionType,
+};
 use kallichore_api::NewSessionResponse;
 use kcshared::jupyter_message::{JupyterChannel, JupyterMessage, JupyterMessageHeader};
 use kcshared::websocket_message::WebsocketMessage;
@@ -556,6 +559,77 @@ async fn test_slow_startup_code() {
     create_session_with_client(&client, session).await;
     match client.start_session(session_id).await.unwrap() {
         kallichore_api::StartSessionResponse::Started(_) => {}
+        other => panic!("{:?}", other),
+    }
+}
+
+/// A new client replaces the one connected to the session, even if the server
+/// is in the middle of a write to it.
+#[tokio::test]
+async fn test_new_client_replaces_old_one() {
+    let Some(python_cmd) = get_python_executable().await else {
+        return;
+    };
+    if !is_ipykernel_available().await {
+        println!("Skipping: ipykernel not available");
+        return;
+    }
+    let server = TestServer::start().await;
+    let client = server.create_client().await;
+    let id = format!("replaced-{}", Uuid::new_v4());
+    create_session_with_client(&client, create_test_session(id.clone(), &python_cmd)).await;
+    let _ = client.start_session(id.clone()).await.unwrap();
+    let url = format!("ws://localhost:{}/sessions/{}/channels", server.port(), id);
+    let run = |code: &str| client.execute_code(id.clone(), ExecuteRequest::new(code.to_string()));
+
+    let timeout = Duration::from_secs(10);
+
+    // More output than fits in the connection of a client that isn't reading
+    let mut stuck = CommunicationChannel::create_websocket(&url).await.unwrap();
+    let _ = run("for _ in range(20): print('x' * 1000000, flush=True)").await;
+
+    // A replaced client that never reads is cut off
+    let mut old = CommunicationChannel::create_websocket(&url).await.unwrap();
+    let ping = create_kernel_info_request();
+    tokio::time::timeout(timeout, async {
+        while stuck.send_message(&ping).await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("The stuck client was not disconnected");
+
+    // A replaced client that reads is told so, and gets no new output
+    let mut new = CommunicationChannel::create_websocket(&url).await.unwrap();
+    let old = tokio::spawn(async move {
+        let mut received = String::new();
+        while let Ok(Some(message)) = old.receive_message().await {
+            received += &message;
+        }
+        received
+    });
+    let _ = run("for i in range(20): print('marker', i, flush=True)").await;
+
+    let received = tokio::time::timeout(timeout, old)
+        .await
+        .expect("The old client was not disconnected")
+        .unwrap();
+    assert!(received.contains("Another client is connecting"));
+    assert!(
+        !received.contains("marker"),
+        "The old client got new output"
+    );
+
+    tokio::time::timeout(timeout, async {
+        let mut message = String::new();
+        while !message.contains("marker 19") {
+            message = new.receive_message().await.unwrap().unwrap();
+        }
+    })
+    .await
+    .expect("The new client did not get its output");
+    match client.get_session(id).await.unwrap() {
+        kallichore_api::GetSessionResponse::SessionDetails(s) => assert!(s.connected),
         other => panic!("{:?}", other),
     }
 }
